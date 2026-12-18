@@ -5,19 +5,6 @@ Description: >
   and shared authoritative DynamoDB tables.
 
 Parameters:
-  InventoryTableName:
-    Type: String
-    Default: autorecover-inventory
-    Description: Shared authoritative stock table name.
-  ReservationsTableName:
-    Type: String
-    Default: autorecover-reservations
-    Description: Shared inventory reservations table name.
-  InventoryAReservedConcurrency:
-    Type: Number
-    Default: 5
-    MinValue: 1
-    Description: Constrained concurrency on primary Inventory A for reproducible flash-sale overload.
   LogLevel:
     Type: String
     Default: INFO
@@ -36,10 +23,8 @@ Globals:
       - x86_64
     Environment:
       Variables:
-        INVENTORY_TABLE:
-          Ref: InventoryTable
-        RESERVATIONS_TABLE:
-          Ref: ReservationsTable
+        INVENTORY_TABLE: autorecover-inventory
+        RESERVATIONS_TABLE: autorecover-reservations
         LOG_LEVEL:
           Ref: LogLevel
 
@@ -47,8 +32,7 @@ Resources:
   InventoryTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName:
-        Ref: InventoryTableName
+      TableName: autorecover-inventory
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: sku
@@ -60,8 +44,7 @@ Resources:
   ReservationsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName:
-        Ref: ReservationsTableName
+      TableName: autorecover-reservations
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: reservation_id
@@ -81,27 +64,30 @@ Resources:
 
   InventoryServiceAFunction:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - InventoryTable
+      - ReservationsTable
     Properties:
       FunctionName: autorecover-inventory-a
       Description: Primary Inventory Service A sharing authoritative DynamoDB inventory state.
       CodeUri: ../workload/inventory_service/
       Handler: app.handler.lambda_handler
-      ReservedConcurrentExecutions:
-        Ref: InventoryAReservedConcurrency
+      ReservedConcurrentExecutions: 5
       Environment:
         Variables:
           SERVICE_ID: inventory-a
           SERVICE_ROLE: primary
       Policies:
         - DynamoDBCrudPolicy:
-            TableName:
-              Ref: InventoryTable
+            TableName: autorecover-inventory
         - DynamoDBCrudPolicy:
-            TableName:
-              Ref: ReservationsTable
+            TableName: autorecover-reservations
 
   InventoryServiceBFunction:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - InventoryTable
+      - ReservationsTable
     Properties:
       FunctionName: autorecover-inventory-b
       Description: Warm-standby Inventory Service B sharing authoritative DynamoDB inventory state.
@@ -113,11 +99,9 @@ Resources:
           SERVICE_ROLE: standby
       Policies:
         - DynamoDBCrudPolicy:
-            TableName:
-              Ref: InventoryTable
+            TableName: autorecover-inventory
         - DynamoDBCrudPolicy:
-            TableName:
-              Ref: ReservationsTable
+            TableName: autorecover-reservations
 
 Outputs:
   InventoryTableName:
