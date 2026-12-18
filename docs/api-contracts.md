@@ -1,25 +1,53 @@
-# AutoRecover — API & Event Integration Contracts
+# AutoRecover — API, Lambda & Event Integration Contracts
 
 **Issue:** `Aaratrika-Shelly/AutoRecover#2` — Define shared architecture contracts  
-**Status:** Proposed MVP Contract (v1.0 Draft for 4-Contributor Sign-Off)  
+**Status:** Updated MVP Contract (v1.1 — Addressing PR #7 Review Feedback)  
 **Authoritative Baseline:** `Aaratrika-Shelly/AutoRecover` `main` (`README.md`)
 
 ---
 
-## 1. General HTTP Conventions
+## 1. General Conventions & Route Ownership
 
-- **Control-Plane Base Path:** `/api/v1`
-- **Workload Public Base Path:** `/api/v1` (plus `/health` for direct service health probes)
-- **Workload Internal Base Path:** `/internal/v1`
-- **Content-Type:** `application/json`
-- **Field Naming & Timestamps:** `snake_case` JSON properties; UTC ISO 8601 / RFC 3339 timestamps.
-- **No Sensitive Data:** Responses must never expose stack traces, credentials, tokens, or payment-card details.
+- **Content-Type:** `application/json`, `snake_case` properties, UTC ISO 8601 / RFC 3339 timestamps (`Z`).
+- **No Sensitive Data:** Never return internal stack traces, secrets, API keys, or payment-card details.
+
+### API Gateway Route Mapping (Workload vs. Control Plane)
+
+Even where both planes share `/api/v1` path conventions, public HTTP routes are cleanly partitioned by plane and target service:
+
+| Route | Plane / Gateway | Target Service | Purpose |
+|---|---|---|---|
+| `GET /health` | Workload | `Order Service` | Public workload ingress health probe |
+| `POST /api/v1/checkout` | Workload | `Order Service` | Submit checkout request (`202 Accepted`) |
+| `GET /api/v1/orders/{order_id}` | Workload | `Order Service` | Poll eventual order/payment status |
+| `GET /api/v1/health` | Control Plane | `FastAPI Recovery API` | Control-plane API process health |
+| `GET /api/v1/services` | Control Plane | `FastAPI Recovery API` | List services and observed health |
+| `GET /api/v1/dependency-graph` | Control Plane | `FastAPI Recovery API` | Retrieve nodes and directed edges |
+| `GET /api/v1/incidents` | Control Plane | `FastAPI Recovery API` | Paginated incident list |
+| `GET /api/v1/incidents/{incident_id}` | Control Plane | `FastAPI Recovery API` | Incident detail + audit timeline |
+| `GET /api/v1/routing/inventory` | Control Plane | `FastAPI Recovery API` | Read-only current routing configuration |
+| `POST /api/v1/recovery/actions` | Control Plane | `FastAPI Recovery API` | Operator-triggered recovery action (`202`) |
+| `GET /api/v1/recovery/actions/{action_id}` | Control Plane | `FastAPI Recovery API` | Retrieve recovery action execution status |
+| `GET /api/v1/metrics` | Control Plane | `FastAPI Recovery API` | Baseline vs. AutoRecover evaluation runs |
+| `POST /api/v1/simulations/flash-sale` *(Optional)* | Control Plane | `FastAPI Recovery API` | Optional dashboard trigger/status hook |
 
 ---
 
-## 2. Unified Error Envelope (All Services)
+## 2. Endpoint Access & Authentication Matrix
 
-Both Control-Plane (`FastAPI Recovery API`) and Workload (`Order Service`, `Inventory Router`, `Inventory A/B`) endpoints must return errors using this envelope (do not return FastAPI's default `{"detail": ...}` shape directly):
+| Tier | Endpoints / Operations | Auth Mechanism (MVP) |
+|---|---|---|
+| **Public Workload API** | `GET /health`, `POST /api/v1/checkout`, `GET /api/v1/orders/{order_id}` | Unauthenticated for demo checkout and local `asyncio` + `httpx` load generator |
+| **Dashboard Read APIs** | `GET /api/v1/health`, `/services`, `/dependency-graph`, `/incidents*`, `/routing/inventory`, `/recovery/actions/{action_id}`, `/metrics` | Lightweight API key or session auth checked by FastAPI middleware / API Gateway; Next.js proxies requests server-side so secrets are **never** embedded in browser code |
+| **Operator Control APIs** | `POST /api/v1/recovery/actions`, `POST /api/v1/simulations/flash-sale` *(optional)* | Authenticated operator API key / authorizer required |
+| **Internal Workload Lambdas** | `Inventory Router`, `Inventory A`, `Inventory B`, `Payment Service` | **Not exposed on public API Gateway.** Invoked service-to-service via AWS IAM (`lambda:InvokeFunction` or SQS event source mapping) |
+| **Control-Plane Worker** | `Recovery Worker` | AWS IAM execution role for CloudWatch, EventBridge, DynamoDB, and `lambda:InvokeFunction` |
+
+---
+
+## 3. Unified HTTP Error Envelope (All HTTP Endpoints)
+
+Both Control-Plane (`FastAPI Recovery API`) and Workload (`Order Service`) HTTP APIs must serialize errors with this exact envelope (never FastAPI's default `{"detail": ...}`):
 
 ```json
 {
@@ -36,21 +64,21 @@ Both Control-Plane (`FastAPI Recovery API`) and Workload (`Order Service`, `Inve
 
 | HTTP Status | Standard Error Code(s) | Meaning |
 |---|---|---|
-| `400` | `BAD_REQUEST` | Malformed JSON or invalid query/path parameter |
-| `401` | `UNAUTHORIZED` | Authentication missing or invalid |
-| `403` | `FORBIDDEN` | Caller lacks permission |
-| `404` | `NOT_FOUND` | Incident, order, reservation, or service ID not found |
-| `409` | `INSUFFICIENT_INVENTORY`, `IDEMPOTENCY_CONFLICT`, `STATE_CONFLICT` | Stock shortage, idempotency hash mismatch, or stale routing version |
-| `422` | `VALIDATION_ERROR` | Syntactically valid JSON that fails schema validation |
-| `429` | `RATE_LIMITED` | Rate limit or concurrency throttle exceeded |
-| `500` | `INTERNAL_SERVER_ERROR` | Unexpected server error |
-| `503` | `SERVICE_UNAVAILABLE` | Required dependency unavailable or circuit breaker open |
+| `400` | `BAD_REQUEST` | Malformed JSON or invalid parameter |
+| `401` | `UNAUTHORIZED` | Missing or invalid authentication credentials |
+| `403` | `FORBIDDEN` | Caller lacks operator/dashboard permissions |
+| `404` | `NOT_FOUND` | Order, incident, action, or service ID does not exist |
+| `409` | `INSUFFICIENT_INVENTORY`, `IDEMPOTENCY_CONFLICT`, `STATE_CONFLICT` | Stock shortage, idempotency hash mismatch, in-flight duplicate, or stale version |
+| `422` | `VALIDATION_ERROR` | Valid JSON failing schema validation |
+| `429` | `RATE_LIMITED` | Rate limit or throttle exceeded |
+| `500` | `INTERNAL_SERVER_ERROR` | Unexpected failure (including unrecoverable compensation failure) |
+| `503` | `SERVICE_UNAVAILABLE` | Dependency unavailable or circuit breaker `OPEN` |
 
 ---
 
-## 3. Control-Plane HTTP Endpoints (Dashboard & Operator)
+## 4. Control-Plane HTTP Endpoints (`FastAPI Recovery API`)
 
-### 3.1 Control-Plane Health Check
+### 4.1 Control-Plane Health Check
 `GET /api/v1/health`
 
 Response (`200 OK`):
@@ -62,7 +90,7 @@ Response (`200 OK`):
 }
 ```
 
-### 3.2 List Services & Latest Health
+### 4.2 List Services & Health
 `GET /api/v1/services`
 
 Response (`200 OK`):
@@ -73,7 +101,7 @@ Response (`200 OK`):
       "id": "order-service",
       "name": "Order Service",
       "type": "workload",
-      "health": "healthy",
+      "health": "degraded",
       "observed_at": "2026-12-18T09:00:05Z"
     },
     {
@@ -94,7 +122,7 @@ Response (`200 OK`):
 }
 ```
 
-### 3.3 Retrieve Dependency Graph
+### 4.3 Retrieve Dependency Graph
 `GET /api/v1/dependency-graph`
 
 Response (`200 OK`):
@@ -138,10 +166,10 @@ Response (`200 OK`):
 }
 ```
 
-### 3.4 List Incidents
+### 4.4 List Incidents
 `GET /api/v1/incidents`
 
-Optional query parameters: `status`, `service_id`, `limit` (default `20`), `next_token` (opaque DynamoDB cursor).
+Optional query parameters: `status`, `root_service`, `limit` (default `20`), `next_token` (DynamoDB cursor).
 
 Response (`200 OK`):
 ```json
@@ -149,7 +177,7 @@ Response (`200 OK`):
   "incidents": [
     {
       "incident_id": "inc-001",
-      "affected_service": "inventory-a",
+      "root_service": "inventory-a",
       "failure_type": "HIGH_LATENCY",
       "severity": "HIGH",
       "status": "RECOVERING",
@@ -165,7 +193,7 @@ Response (`200 OK`):
 }
 ```
 
-### 3.5 Retrieve One Incident (with Audit Timeline)
+### 4.5 Retrieve One Incident (with Audit Timeline)
 `GET /api/v1/incidents/{incident_id}`
 
 Response (`200 OK`):
@@ -173,7 +201,7 @@ Response (`200 OK`):
 {
   "incident": {
     "incident_id": "inc-001",
-    "affected_service": "inventory-a",
+    "root_service": "inventory-a",
     "failure_type": "HIGH_LATENCY",
     "severity": "HIGH",
     "status": "VERIFYING",
@@ -204,7 +232,7 @@ Response (`200 OK`):
 }
 ```
 
-### 3.6 Retrieve Inventory Routing Configuration (Read-Only)
+### 4.6 Retrieve Inventory Routing Configuration (Read-Only)
 `GET /api/v1/routing/inventory`
 
 Response (`200 OK`):
@@ -213,20 +241,32 @@ Response (`200 OK`):
   "config_id": "inventory-routing",
   "active_inventory": "inventory-b",
   "standby_inventory": "inventory-a",
-  "circuit_breaker_state": "CLOSED",
-  "failure_count": 0,
+  "targets": {
+    "inventory-a": {
+      "circuit_breaker_state": "OPEN",
+      "failure_count": 5,
+      "opened_at": "2026-12-18T09:01:00Z",
+      "cooldown_until": "2026-12-18T09:03:00Z"
+    },
+    "inventory-b": {
+      "circuit_breaker_state": "CLOSED",
+      "failure_count": 0,
+      "opened_at": null,
+      "cooldown_until": null
+    }
+  },
   "cooldown_until": "2026-12-18T09:02:02Z",
   "version": 2,
   "updated_at": "2026-12-18T09:01:02Z",
   "updated_by": "recovery-worker",
-  "reason": "Failover after inventory-a became unhealthy"
+  "reason": "Opened inventory-a breaker and failed over active route to healthy inventory-b"
 }
 ```
 
-### 3.7 Request Manual Recovery Action (Operator)
+### 4.7 Request Manual Recovery Action (Operator)
 `POST /api/v1/recovery/actions`
 
-Note: Automated EventBridge recovery runs directly inside `Recovery Worker` without calling this HTTP endpoint. This endpoint supports optional operator-initiated actions.
+Automated EventBridge recovery executes inside `Recovery Worker` without calling this endpoint.
 
 Request:
 ```json
@@ -248,10 +288,31 @@ Response (`202 Accepted`):
 }
 ```
 
-### 3.8 Retrieve Evaluation & Dashboard Metrics
+### 4.8 Retrieve Recovery Action Status
+`GET /api/v1/recovery/actions/{action_id}`
+
+Response (`200 OK`):
+```json
+{
+  "action_id": "act-001",
+  "incident_id": "inc-001",
+  "policy_id": "pol-inventory-failover",
+  "action_type": "INVENTORY_FAILOVER",
+  "target_service": "inventory-b",
+  "status": "SUCCEEDED",
+  "attempt_number": 1,
+  "idempotency_key": "inc-001:INVENTORY_FAILOVER:attempt-1",
+  "requested_at": "2026-12-18T09:01:00Z",
+  "started_at": "2026-12-18T09:01:00Z",
+  "completed_at": "2026-12-18T09:01:02Z",
+  "message": "Opened inventory-a circuit breaker, verified inventory-b health, and updated active_inventory to inventory-b"
+}
+```
+
+### 4.9 Retrieve Evaluation & Dashboard Metrics
 `GET /api/v1/metrics`
 
-Optional query parameter: `run_id` or `mode` (`BASELINE` | `AUTORECOVER`).
+Optional query parameters: `run_id`, `mode` (`BASELINE` | `AUTORECOVER`).
 
 Response (`200 OK`):
 ```json
@@ -262,6 +323,18 @@ Response (`200 OK`):
       "mode": "BASELINE",
       "started_at": "2026-12-18T08:50:00Z",
       "completed_at": "2026-12-18T08:55:00Z",
+      "traffic_profile": {
+        "generator": "local-asyncio-httpx",
+        "requests_per_second": 40,
+        "duration_seconds": 300,
+        "total_requests": 12000,
+        "initial_stock_per_sku": 15000
+      },
+      "fault_scenario": {
+        "target_service": "inventory-a",
+        "fault_type": "CONCURRENCY_THROTTLE_LATENCY",
+        "injected_at": "2026-12-18T08:50:30Z"
+      },
       "mttd_seconds": 4.5,
       "mttr_seconds": null,
       "checkout_success_rate": 0.42,
@@ -277,6 +350,18 @@ Response (`200 OK`):
       "mode": "AUTORECOVER",
       "started_at": "2026-12-18T09:00:00Z",
       "completed_at": "2026-12-18T09:05:00Z",
+      "traffic_profile": {
+        "generator": "local-asyncio-httpx",
+        "requests_per_second": 40,
+        "duration_seconds": 300,
+        "total_requests": 12000,
+        "initial_stock_per_sku": 15000
+      },
+      "fault_scenario": {
+        "target_service": "inventory-a",
+        "fault_type": "CONCURRENCY_THROTTLE_LATENCY",
+        "injected_at": "2026-12-18T09:00:30Z"
+      },
       "mttd_seconds": 4.2,
       "mttr_seconds": 12.8,
       "checkout_success_rate": 0.96,
@@ -291,26 +376,49 @@ Response (`200 OK`):
 }
 ```
 
+### 4.10 Optional Flash-Sale Simulation Trigger *(Optional for MVP)*
+`POST /api/v1/simulations/flash-sale`
+
+Primary flash-sale traffic is generated by the local Python `asyncio` + `httpx` script. If the dashboard exposes a trigger button, it uses this contract:
+
+Request:
+```json
+{
+  "mode": "AUTORECOVER",
+  "requests_per_second": 40,
+  "duration_seconds": 300
+}
+```
+
+Response (`202 Accepted`):
+```json
+{
+  "run_id": "run-autorecover-001",
+  "status": "STARTED",
+  "message": "Flash-sale evaluation run initiated"
+}
+```
+
 ---
 
-## 4. Workload Service Interfaces
+## 5. Workload Public HTTP Endpoints (`Order Service`)
 
-### 4.1 Workload Health Check Contract (All Workload Services)
+### 5.1 Order Service Health Check
 `GET /health`
-
-Implemented by `Order Service`, `Inventory Router`, `Inventory A`, `Inventory B`, and `Payment Service` for pre-failover health checks and post-recovery verification.
 
 Response (`200 OK`):
 ```json
 {
   "status": "healthy",
-  "service": "inventory-b",
+  "service": "order-service",
   "timestamp": "2026-12-18T09:00:05Z"
 }
 ```
 
-### 4.2 Order Service — Checkout
+### 5.2 Create Checkout Order
 `POST /api/v1/checkout`
+
+**Semantics:** Returns `202 Accepted` with `status: "PENDING_PAYMENT"`. This indicates the order was validated, inventory was reserved, and the payment job was queued to SQS — **not** that payment succeeded. Callers poll `GET /api/v1/orders/{order_id}` for eventual payment completion.
 
 Request:
 ```json
@@ -326,28 +434,49 @@ Request:
 }
 ```
 
-Accepted Response (`202 Accepted` — asynchronous payment via SQS):
+Response (`202 Accepted`):
 ```json
 {
   "order_id": "order-a1b2c3d4",
   "status": "PENDING_PAYMENT",
-  "reservation_id": "res-987654",
-  "message": "Order accepted; payment processing queued"
+  "reservation_id": "res-order-a1b2c3d4",
+  "message": "Order accepted for asynchronous payment processing"
 }
 ```
 
-Key error responses (using Section 2 envelope):
-- `409 INSUFFICIENT_INVENTORY` — Requested stock unavailable.
-- `409 IDEMPOTENCY_CONFLICT` — `(customer_id, idempotency_key)` reused with different `request_hash`.
-- `422 VALIDATION_ERROR` — Invalid `sku`, non-positive `quantity`, or empty `items`.
-- `503 SERVICE_UNAVAILABLE` — Inventory Router / active inventory / SQS unavailable or circuit breaker open.
+### 5.3 Retrieve Order & Payment Status
+`GET /api/v1/orders/{order_id}`
 
-### 4.3 Inventory Router — Reserve Inventory (Internal)
-`POST /internal/v1/inventory/reservations`
-
-Request:
+Response (`200 OK`):
 ```json
 {
+  "order_id": "order-a1b2c3d4",
+  "customer_id": "customer-001",
+  "status": "PAID",
+  "reservation_id": "res-order-a1b2c3d4",
+  "items": [
+    {
+      "sku": "SKU-123",
+      "quantity": 2
+    }
+  ],
+  "created_at": "2026-12-18T09:01:05Z",
+  "updated_at": "2026-12-18T09:01:08Z"
+}
+```
+
+---
+
+## 6. Internal Workload Lambda Contracts (Direct `boto3` Invoke)
+
+Internal workload Lambdas (`Inventory Router`, `Inventory A`, `Inventory B`, `Payment Service`) are invoked via AWS IAM-authenticated Lambda invocations (`lambda:InvokeFunction`), **not** exposed via public API Gateway routes.
+
+### 6.1 Reserve Inventory (`Order Service` → `Inventory Router` → `Inventory A/B`)
+
+Invoke Payload (`operation: "reserve"`):
+```json
+{
+  "operation": "reserve",
   "order_id": "order-a1b2c3d4",
   "items": [
     {
@@ -359,42 +488,90 @@ Request:
 }
 ```
 
-Success Response (`200 OK`):
+Success Response (`status_code: 200`):
 ```json
 {
-  "reservation_id": "res-987654",
-  "status": "RESERVED",
-  "items": [
-    {
-      "sku": "SKU-123",
-      "quantity": 2
-    }
-  ]
+  "status_code": 200,
+  "body": {
+    "reservation_id": "res-order-a1b2c3d4",
+    "status": "RESERVED",
+    "items": [
+      {
+        "sku": "SKU-123",
+        "quantity": 2
+      }
+    ]
+  }
 }
 ```
 
-The `Inventory Router` must return the exact same contract regardless of whether `Inventory A` or `Inventory B` fulfilled the reservation.
-
-### 4.4 Inventory Router — Release Reservation (Compensation)
-`POST /internal/v1/inventory/reservations/{reservation_id}/release`
-
-Used when order persistence or SQS enqueue fails after inventory reservation succeeds.
-
-Success Response (`200 OK`):
+Error Response (`status_code: 409` or `503`): uses the Section 3 error envelope under `body`:
 ```json
 {
-  "reservation_id": "res-987654",
-  "status": "RELEASED"
+  "status_code": 503,
+  "body": {
+    "error": {
+      "code": "SERVICE_UNAVAILABLE",
+      "message": "Circuit breaker is OPEN for inventory-a",
+      "request_id": "req-003",
+      "details": {
+        "service": "inventory-a"
+      }
+    }
+  }
+}
+```
+
+### 6.2 Release Reservation (`Order Service` → `Inventory Router` → `Inventory A/B`)
+
+Invoke Payload (`operation: "release"`):
+```json
+{
+  "operation": "release",
+  "reservation_id": "res-order-a1b2c3d4",
+  "idempotency_key": "order-a1b2c3d4-release"
+}
+```
+
+Success Response (`status_code: 200`):
+```json
+{
+  "status_code": 200,
+  "body": {
+    "reservation_id": "res-order-a1b2c3d4",
+    "status": "RELEASED"
+  }
+}
+```
+
+### 6.3 Internal Lambda Health Check (`Recovery Worker` → `Inventory B` / `Inventory Router` / `Payment Service`)
+
+Invoke Payload (`operation: "health_check"`):
+```json
+{
+  "operation": "health_check"
+}
+```
+
+Success Response (`status_code: 200`):
+```json
+{
+  "status_code": 200,
+  "body": {
+    "status": "healthy",
+    "service": "inventory-b",
+    "timestamp": "2026-12-18T09:01:01Z"
+  }
 }
 ```
 
 ---
 
-## 5. EventBridge → Recovery Worker Integration (Non-HTTP)
+## 7. EventBridge → Recovery Worker Integration (Non-HTTP)
 
-CloudWatch alarms emit AWS `CloudWatch Alarm State Change` events via Amazon EventBridge (`detail-type: "CloudWatch Alarm State Change"`, `source: "aws.cloudwatch"`, `detail.state.value: "ALARM"`).
+CloudWatch alarms emit `CloudWatch Alarm State Change` events via Amazon EventBridge (`source: "aws.cloudwatch"`, `detail.state.value: "ALARM"`).
 
-Example incoming AWS EventBridge payload (subset):
+Example incoming payload (subset):
 ```json
 {
   "id": "eb-12345678",
@@ -414,21 +591,4 @@ Example incoming AWS EventBridge payload (subset):
 }
 ```
 
-**Integration Rules:**
-1. Only `Recovery Worker` consumes EventBridge alarm events (never `Order Service` or `frontend/`).
-2. `Recovery Worker` maps the alarm name/metadata to a `NormalisedIncidentEvent` (`docs/schemas.md` Section 5).
-3. Duplicate EventBridge deliveries are ignored safely via `deduplication_key` and action `idempotency_key`.
-4. Unmapped or malformed alarm events are logged without crashing the worker or mutating routing config.
-
----
-
-## 6. Contract Ownership Matrix
-
-| Contract | Confirming Owner(s) |
-|---|---|
-| `POST /api/v1/checkout`, `autorecover-orders`, `SQSPaymentJob` | Workload / Order Service Owner |
-| Inventory Router reservation/release & `autorecover-inventory` / `autorecover-reservations` | Inventory Services Owner |
-| `autorecover-routing-config` & circuit-breaker behaviour | Inventory Router + Recovery Worker Owners |
-| `NormalisedIncidentEvent`, `IncidentRecord`, `RecoveryPolicy`, `RecoveryAction`, `AuditRecord` | Control-Plane Owner |
-| `ServiceNode`, `DependencyGraph`, `/api/v1/*` Dashboard APIs, `EvaluationRunMetrics` | Control-Plane + Frontend Owners |
-| CloudWatch Alarms & EventBridge Rules | Infrastructure + Recovery Worker Owners |
+Only `Recovery Worker` consumes these events, normalizing them into `NormalisedIncidentEvent` (`docs/schemas.md` Section 5) and ignoring duplicate deliveries safely.
