@@ -36,15 +36,19 @@ Globals:
       - x86_64
     Environment:
       Variables:
-        INVENTORY_TABLE: !Ref InventoryTable
-        RESERVATIONS_TABLE: !Ref ReservationsTable
-        LOG_LEVEL: !Ref LogLevel
+        INVENTORY_TABLE:
+          Ref: InventoryTable
+        RESERVATIONS_TABLE:
+          Ref: ReservationsTable
+        LOG_LEVEL:
+          Ref: LogLevel
 
 Resources:
   InventoryTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Ref InventoryTableName
+      TableName:
+        Ref: InventoryTableName
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: sku
@@ -56,7 +60,8 @@ Resources:
   ReservationsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Ref ReservationsTableName
+      TableName:
+        Ref: ReservationsTableName
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: reservation_id
@@ -81,16 +86,19 @@ Resources:
       Description: Primary Inventory Service A sharing authoritative DynamoDB inventory state.
       CodeUri: ../workload/inventory_service/
       Handler: app.handler.lambda_handler
-      ReservedConcurrentExecutions: !Ref InventoryAReservedConcurrency
+      ReservedConcurrentExecutions:
+        Ref: InventoryAReservedConcurrency
       Environment:
         Variables:
           SERVICE_ID: inventory-a
           SERVICE_ROLE: primary
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: !Ref InventoryTable
+            TableName:
+              Ref: InventoryTable
         - DynamoDBCrudPolicy:
-            TableName: !Ref ReservationsTable
+            TableName:
+              Ref: ReservationsTable
 
   InventoryServiceBFunction:
     Type: AWS::Serverless::Function
@@ -105,20 +113,30 @@ Resources:
           SERVICE_ROLE: standby
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: !Ref InventoryTable
+            TableName:
+              Ref: InventoryTable
         - DynamoDBCrudPolicy:
-            TableName: !Ref ReservationsTable
+            TableName:
+              Ref: ReservationsTable
 
 Outputs:
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
-    Value: !Ref InventoryTable
+    Value:
+      Ref: InventoryTable
   ReservationsTableName:
     Description: Authoritative DynamoDB reservations table name
-    Value: !Ref ReservationsTable
+    Value:
+      Ref: ReservationsTable
   InventoryServiceAArn:
     Description: ARN of primary Inventory Service A Lambda
-    Value: !GetAtt InventoryServiceAFunction.Arn
+    Value:
+      Fn::GetAtt:
+        - InventoryServiceAFunction
+        - Arn
   InventoryServiceBArn:
     Description: ARN of warm-standby Inventory Service B Lambda
-    Value: !GetAtt InventoryServiceBFunction.Arn
+    Value:
+      Fn::GetAtt:
+        - InventoryServiceBFunction
+        - Arn

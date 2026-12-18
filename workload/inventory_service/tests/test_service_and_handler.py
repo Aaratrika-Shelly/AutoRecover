@@ -238,15 +238,7 @@ def test_sam_template_defines_primary_and_standby_on_shared_tables() -> None:
     template_path = Path(__file__).resolve().parents[3] / "infrastructure" / "template.yaml"
     assert template_path.exists()
 
-    class _CfnLoader(yaml.SafeLoader):
-        pass
-
-    for tag in ("!Ref", "!GetAtt", "!Sub"):
-        _CfnLoader.add_constructor(
-            tag, lambda loader, node: {tag: loader.construct_scalar(node)}
-        )
-
-    template = yaml.load(template_path.read_text(), Loader=_CfnLoader)
+    template = yaml.safe_load(template_path.read_text())
     resources = template["Resources"]
 
     fn_a = resources["InventoryServiceAFunction"]["Properties"]
