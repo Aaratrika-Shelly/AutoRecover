@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
+
 Description: >
-  AutoRecover Workload Inventory Services (Primary A & Warm Standby B)
-  and shared authoritative DynamoDB tables.
+  AutoRecover workload inventory services (Primary A and Warm Standby B),
+  shared DynamoDB tables, and Dynamic Inventory Router.
 
 Parameters:
   LogLevel:
@@ -103,24 +104,65 @@ Resources:
         - DynamoDBCrudPolicy:
             TableName: autorecover-reservations
 
+  RoutingConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-routing-config
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: config_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: config_id
+          KeyType: HASH
+
+  InventoryRouterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: autorecover-inventory-router
+      Description: Routes inventory requests to the active inventory service.
+      CodeUri: ../workload/inventory_router/
+      Handler: app.handler.lambda_handler
+      Environment:
+        Variables:
+          ROUTING_TABLE: !Ref RoutingConfigTable
+          INVENTORY_A_FUNCTION: !GetAtt InventoryServiceAFunction.Arn
+          INVENTORY_B_FUNCTION: !GetAtt InventoryServiceBFunction.Arn
+          LOG_LEVEL: !Ref LogLevel
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt RoutingConfigTable.Arn
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                - !GetAtt InventoryServiceAFunction.Arn
+                - !GetAtt InventoryServiceBFunction.Arn
+
 Outputs:
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
-    Value:
-      Ref: InventoryTable
+    Value: !Ref InventoryTable
+
   ReservationsTableName:
     Description: Authoritative DynamoDB reservations table name
-    Value:
-      Ref: ReservationsTable
+    Value: !Ref ReservationsTable
+
   InventoryServiceAArn:
     Description: ARN of primary Inventory Service A Lambda
-    Value:
-      Fn::GetAtt:
-        - InventoryServiceAFunction
-        - Arn
+    Value: !GetAtt InventoryServiceAFunction.Arn
+
   InventoryServiceBArn:
     Description: ARN of warm-standby Inventory Service B Lambda
-    Value:
-      Fn::GetAtt:
-        - InventoryServiceBFunction
-        - Arn
+    Value: !GetAtt InventoryServiceBFunction.Arn
+
+  RoutingConfigTableName:
+    Description: Routing configuration DynamoDB table
+    Value: !Ref RoutingConfigTable
+
+  InventoryRouterFunctionName:
+    Description: Dynamic Inventory Router Lambda
+    Value: !Ref InventoryRouterFunction
