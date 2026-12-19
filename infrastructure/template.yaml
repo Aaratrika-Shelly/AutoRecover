@@ -1,0 +1,69 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: AutoRecover Dynamic Inventory Router infrastructure
+
+Parameters:
+  InventoryAFunctionArn:
+    Type: String
+    Description: ARN of the existing Inventory A Lambda
+
+  InventoryBFunctionArn:
+    Type: String
+    Description: ARN of the existing Inventory B Lambda
+
+Resources:
+
+  RoutingConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-routing-config
+      BillingMode: PAY_PER_REQUEST
+
+      AttributeDefinitions:
+        - AttributeName: config_id
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: config_id
+          KeyType: HASH
+
+  InventoryRouterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: autorecover-inventory-router
+      Runtime: python3.12
+      Handler: app.handler.lambda_handler
+      CodeUri: ../workload/inventory_router/
+      Timeout: 10
+      MemorySize: 256
+
+      Environment:
+        Variables:
+          ROUTING_TABLE: !Ref RoutingConfigTable
+          INVENTORY_A_FUNCTION: !Ref InventoryAFunctionArn
+          INVENTORY_B_FUNCTION: !Ref InventoryBFunctionArn
+          LOG_LEVEL: INFO
+
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt RoutingConfigTable.Arn
+
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                - !Ref InventoryAFunctionArn
+                - !Ref InventoryBFunctionArn
+
+Outputs:
+  RoutingConfigTableName:
+    Description: Routing configuration DynamoDB table
+    Value: !Ref RoutingConfigTable
+
+  InventoryRouterFunctionName:
+    Description: Dynamic Inventory Router Lambda
+    Value: !Ref InventoryRouterFunction
