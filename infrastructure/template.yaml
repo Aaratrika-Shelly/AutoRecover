@@ -1,0 +1,126 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AutoRecover Workload Inventory Services (Primary A & Warm Standby B)
+  and shared authoritative DynamoDB tables.
+
+Parameters:
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        INVENTORY_TABLE: autorecover-inventory
+        RESERVATIONS_TABLE: autorecover-reservations
+        LOG_LEVEL:
+          Ref: LogLevel
+
+Resources:
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-inventory
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: sku
+          AttributeType: S
+      KeySchema:
+        - AttributeName: sku
+          KeyType: HASH
+
+  ReservationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-reservations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: reservation_id
+          AttributeType: S
+        - AttributeName: order_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: reservation_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-order-id
+          KeySchema:
+            - AttributeName: order_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  InventoryServiceAFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - InventoryTable
+      - ReservationsTable
+    Properties:
+      FunctionName: autorecover-inventory-a
+      Description: Primary Inventory Service A sharing authoritative DynamoDB inventory state.
+      CodeUri: ../workload/inventory_service/
+      Handler: app.handler.lambda_handler
+      ReservedConcurrentExecutions: 5
+      Environment:
+        Variables:
+          SERVICE_ID: inventory-a
+          SERVICE_ROLE: primary
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-inventory
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-reservations
+
+  InventoryServiceBFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - InventoryTable
+      - ReservationsTable
+    Properties:
+      FunctionName: autorecover-inventory-b
+      Description: Warm-standby Inventory Service B sharing authoritative DynamoDB inventory state.
+      CodeUri: ../workload/inventory_service/
+      Handler: app.handler.lambda_handler
+      Environment:
+        Variables:
+          SERVICE_ID: inventory-b
+          SERVICE_ROLE: standby
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-inventory
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-reservations
+
+Outputs:
+  InventoryTableName:
+    Description: Authoritative DynamoDB inventory table name
+    Value:
+      Ref: InventoryTable
+  ReservationsTableName:
+    Description: Authoritative DynamoDB reservations table name
+    Value:
+      Ref: ReservationsTable
+  InventoryServiceAArn:
+    Description: ARN of primary Inventory Service A Lambda
+    Value:
+      Fn::GetAtt:
+        - InventoryServiceAFunction
+        - Arn
+  InventoryServiceBArn:
+    Description: ARN of warm-standby Inventory Service B Lambda
+    Value:
+      Fn::GetAtt:
+        - InventoryServiceBFunction
+        - Arn
