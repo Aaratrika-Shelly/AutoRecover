@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.exceptions import InventoryServiceError, ValidationDomainError
+from app.metrics import emit_inventory_metrics
 from app.models import (
     ConfirmReservationRequest,
     ErrorDetail,
@@ -175,9 +176,13 @@ def lambda_handler(
         if "reservation_id" in event:
             base_fields["reservation_id"] = event["reservation_id"]
 
+    status_code = 500
+    error_code: str | None = "INTERNAL_SERVER_ERROR"
     try:
         body = _dispatch_operation(active_service, event)
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        status_code = 200
+        error_code = None
         logger.info(
             "Inventory operation succeeded",
             extra={"structured_fields": {**base_fields, "duration_ms": duration_ms}},
@@ -186,6 +191,8 @@ def lambda_handler(
 
     except InventoryServiceError as exc:
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        status_code = exc.status_code
+        error_code = exc.code
         logger.warning(
             exc.message,
             extra={
@@ -207,6 +214,8 @@ def lambda_handler(
 
     except Exception:
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        status_code = 500
+        error_code = "INTERNAL_SERVER_ERROR"
         logger.exception(
             "Unexpected inventory service failure",
             extra={
@@ -222,5 +231,16 @@ def lambda_handler(
             status_code=500,
             code="INTERNAL_SERVER_ERROR",
             message="An unexpected error occurred",
+            request_id=request_id,
+        )
+
+    finally:
+        duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        emit_inventory_metrics(
+            service_id=settings.service_id,
+            operation=operation,
+            duration_ms=duration_ms,
+            status_code=status_code,
+            error_code=error_code,
             request_id=request_id,
         )

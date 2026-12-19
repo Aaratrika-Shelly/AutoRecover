@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  AutoRecover Workload Inventory Services (Primary A & Warm Standby B)
-  and shared authoritative DynamoDB tables.
+  AutoRecover Workload Inventory Services, Shared DynamoDB Tables,
+  CloudWatch High-Resolution Alarms, EventBridge Routing, and Recovery Worker Ingestion.
 
 Parameters:
   LogLevel:
@@ -23,8 +23,6 @@ Globals:
       - x86_64
     Environment:
       Variables:
-        INVENTORY_TABLE: autorecover-inventory
-        RESERVATIONS_TABLE: autorecover-reservations
         LOG_LEVEL:
           Ref: LogLevel
 
@@ -62,6 +60,21 @@ Resources:
           Projection:
             ProjectionType: ALL
 
+  EventDeduplicationTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-event-dedup
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: dedup_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: dedup_key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
   InventoryServiceAFunction:
     Type: AWS::Serverless::Function
     DependsOn:
@@ -77,6 +90,8 @@ Resources:
         Variables:
           SERVICE_ID: inventory-a
           SERVICE_ROLE: primary
+          INVENTORY_TABLE: autorecover-inventory
+          RESERVATIONS_TABLE: autorecover-reservations
       Policies:
         - DynamoDBCrudPolicy:
             TableName: autorecover-inventory
@@ -97,11 +112,208 @@ Resources:
         Variables:
           SERVICE_ID: inventory-b
           SERVICE_ROLE: standby
+          INVENTORY_TABLE: autorecover-inventory
+          RESERVATIONS_TABLE: autorecover-reservations
       Policies:
         - DynamoDBCrudPolicy:
             TableName: autorecover-inventory
         - DynamoDBCrudPolicy:
             TableName: autorecover-reservations
+
+  RecoveryWorkerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - EventDeduplicationTable
+    Properties:
+      FunctionName: autorecover-recovery-worker
+      Description: Control-plane Recovery Worker ingesting and normalizing EventBridge alarm events.
+      CodeUri: ../control-plane/recovery_worker/
+      Handler: app.handler.lambda_handler
+      Timeout: 30
+      Environment:
+        Variables:
+          EVENT_DEDUP_TABLE: autorecover-event-dedup
+          DEDUP_TTL_SECONDS: '900'
+          ALARM_PREFIX: autorecover-
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-event-dedup
+
+  MonitoringEventDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: autorecover-monitoring-event-dlq
+      MessageRetentionPeriod: 1209600
+
+  MonitoringEventDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - Ref: MonitoringEventDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSendToDLQ
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource:
+              Fn::GetAtt:
+                - MonitoringEventDLQ
+                - Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  Fn::GetAtt:
+                    - AlarmStateChangeRule
+                    - Arn
+
+  InventoryAHighLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: autorecover-inventory-a-high-latency
+      AlarmDescription: Triggers when Inventory A p95 reserve latency exceeds 1500ms across 2 consecutive 10s periods.
+      Namespace: AutoRecover/Workload
+      MetricName: OperationLatencyMs
+      Dimensions:
+        - Name: ServiceId
+          Value: inventory-a
+        - Name: Operation
+          Value: reserve
+      ExtendedStatistic: p95
+      Period: 10
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1500
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  InventoryAHighErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: autorecover-inventory-a-high-error-rate
+      AlarmDescription: Triggers when Inventory A custom EMF error count reaches 5 across 2 consecutive 10s periods.
+      Namespace: AutoRecover/Workload
+      MetricName: OperationErrorCount
+      Dimensions:
+        - Name: ServiceId
+          Value: inventory-a
+        - Name: Operation
+          Value: reserve
+      Statistic: Sum
+      Period: 10
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  InventoryAThrottlingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn:
+      - InventoryServiceAFunction
+    Properties:
+      AlarmName: autorecover-inventory-a-throttling
+      AlarmDescription: Triggers when Inventory A Lambda throttles reach 3 in a 60s evaluation period.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: autorecover-inventory-a
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  InventoryAErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn:
+      - InventoryServiceAFunction
+    Properties:
+      AlarmName: autorecover-inventory-a-errors
+      AlarmDescription: Triggers when Inventory A Lambda invocation errors reach 3 in a 60s evaluation period.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: autorecover-inventory-a
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  InventoryBHighErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: autorecover-inventory-b-high-error-rate
+      AlarmDescription: Triggers when warm-standby Inventory B experiences high error counts across 2 consecutive 10s periods.
+      Namespace: AutoRecover/Workload
+      MetricName: OperationErrorCount
+      Dimensions:
+        - Name: ServiceId
+          Value: inventory-b
+        - Name: Operation
+          Value: reserve
+      Statistic: Sum
+      Period: 10
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  AlarmStateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: autorecover-alarm-state-change
+      Description: Routes AutoRecover CloudWatch alarm state changes directly to Recovery Worker Lambda.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - prefix: autorecover-
+          state:
+            value:
+              - ALARM
+              - OK
+              - INSUFFICIENT_DATA
+      Targets:
+        - Id: RecoveryWorkerTarget
+          Arn:
+            Fn::GetAtt:
+              - RecoveryWorkerFunction
+              - Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+            MaximumEventAgeInSeconds: 300
+          DeadLetterConfig:
+            Arn:
+              Fn::GetAtt:
+                - MonitoringEventDLQ
+                - Arn
+
+  RecoveryWorkerEventBridgePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Ref: RecoveryWorkerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn:
+        Fn::GetAtt:
+          - AlarmStateChangeRule
+          - Arn
 
 Outputs:
   InventoryTableName:
@@ -112,6 +324,10 @@ Outputs:
     Description: Authoritative DynamoDB reservations table name
     Value:
       Ref: ReservationsTable
+  EventDeduplicationTableName:
+    Description: EventBridge deduplication DynamoDB table name
+    Value:
+      Ref: EventDeduplicationTable
   InventoryServiceAArn:
     Description: ARN of primary Inventory Service A Lambda
     Value:
@@ -124,3 +340,13 @@ Outputs:
       Fn::GetAtt:
         - InventoryServiceBFunction
         - Arn
+  RecoveryWorkerArn:
+    Description: ARN of control-plane Recovery Worker Lambda
+    Value:
+      Fn::GetAtt:
+        - RecoveryWorkerFunction
+        - Arn
+  MonitoringEventDLQUrl:
+    Description: URL of EventBridge monitoring dead-letter queue
+    Value:
+      Ref: MonitoringEventDLQ
