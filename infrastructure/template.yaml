@@ -1,29 +1,117 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
-Description: AutoRecover Dynamic Inventory Router infrastructure
+Description: >
+  AutoRecover workload inventory services (Primary A and Warm Standby B),
+  shared DynamoDB tables, and Dynamic Inventory Router.
 
 Parameters:
-  InventoryAFunctionArn:
+  LogLevel:
     Type: String
-    Description: ARN of the existing Inventory A Lambda
+    Default: INFO
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
 
-  InventoryBFunctionArn:
-    Type: String
-    Description: ARN of the existing Inventory B Lambda
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        INVENTORY_TABLE: autorecover-inventory
+        RESERVATIONS_TABLE: autorecover-reservations
+        LOG_LEVEL:
+          Ref: LogLevel
 
 Resources:
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-inventory
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: sku
+          AttributeType: S
+      KeySchema:
+        - AttributeName: sku
+          KeyType: HASH
+
+  ReservationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-reservations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: reservation_id
+          AttributeType: S
+        - AttributeName: order_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: reservation_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-order-id
+          KeySchema:
+            - AttributeName: order_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  InventoryServiceAFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - InventoryTable
+      - ReservationsTable
+    Properties:
+      FunctionName: autorecover-inventory-a
+      Description: Primary Inventory Service A sharing authoritative DynamoDB inventory state.
+      CodeUri: ../workload/inventory_service/
+      Handler: app.handler.lambda_handler
+      ReservedConcurrentExecutions: 5
+      Environment:
+        Variables:
+          SERVICE_ID: inventory-a
+          SERVICE_ROLE: primary
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-inventory
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-reservations
+
+  InventoryServiceBFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - InventoryTable
+      - ReservationsTable
+    Properties:
+      FunctionName: autorecover-inventory-b
+      Description: Warm-standby Inventory Service B sharing authoritative DynamoDB inventory state.
+      CodeUri: ../workload/inventory_service/
+      Handler: app.handler.lambda_handler
+      Environment:
+        Variables:
+          SERVICE_ID: inventory-b
+          SERVICE_ROLE: standby
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-inventory
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-reservations
 
   RoutingConfigTable:
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: autorecover-routing-config
       BillingMode: PAY_PER_REQUEST
-
       AttributeDefinitions:
         - AttributeName: config_id
           AttributeType: S
-
       KeySchema:
         - AttributeName: config_id
           KeyType: HASH
@@ -32,34 +120,45 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: autorecover-inventory-router
-      Runtime: python3.12
-      Handler: app.handler.lambda_handler
+      Description: Routes inventory requests to the active inventory service.
       CodeUri: ../workload/inventory_router/
-      Timeout: 10
-      MemorySize: 256
-
+      Handler: app.handler.lambda_handler
       Environment:
         Variables:
           ROUTING_TABLE: !Ref RoutingConfigTable
-          INVENTORY_A_FUNCTION: !Ref InventoryAFunctionArn
-          INVENTORY_B_FUNCTION: !Ref InventoryBFunctionArn
-          LOG_LEVEL: INFO
-
+          INVENTORY_A_FUNCTION: !GetAtt InventoryServiceAFunction.Arn
+          INVENTORY_B_FUNCTION: !GetAtt InventoryServiceBFunction.Arn
+          LOG_LEVEL: !Ref LogLevel
       Policies:
         - Statement:
             - Effect: Allow
               Action:
                 - dynamodb:GetItem
               Resource: !GetAtt RoutingConfigTable.Arn
-
             - Effect: Allow
               Action:
                 - lambda:InvokeFunction
               Resource:
-                - !Ref InventoryAFunctionArn
-                - !Ref InventoryBFunctionArn
+                - !GetAtt InventoryServiceAFunction.Arn
+                - !GetAtt InventoryServiceBFunction.Arn
 
 Outputs:
+  InventoryTableName:
+    Description: Authoritative DynamoDB inventory table name
+    Value: !Ref InventoryTable
+
+  ReservationsTableName:
+    Description: Authoritative DynamoDB reservations table name
+    Value: !Ref ReservationsTable
+
+  InventoryServiceAArn:
+    Description: ARN of primary Inventory Service A Lambda
+    Value: !GetAtt InventoryServiceAFunction.Arn
+
+  InventoryServiceBArn:
+    Description: ARN of warm-standby Inventory Service B Lambda
+    Value: !GetAtt InventoryServiceBFunction.Arn
+
   RoutingConfigTableName:
     Description: Routing configuration DynamoDB table
     Value: !Ref RoutingConfigTable
