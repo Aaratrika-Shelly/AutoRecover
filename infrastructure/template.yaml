@@ -25,6 +25,18 @@ Parameters:
     Default: ''
     NoEcho: true
     Description: Secret API key required for operator endpoints (X-Operator-API-Key).
+  PaymentSimulatedOutcome:
+    Type: String
+    Default: auto
+    AllowedValues:
+      - auto
+      - success
+      - failure
+  PaymentSimulatedFailureRatePercent:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 100
 
 Globals:
   Function:
@@ -641,6 +653,105 @@ Resources:
             Path: /api/v1/recovery/actions/{action_id}
             Method: GET
 
+  PaymentIdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-payment-idempotency
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiration
+        Enabled: true
+
+  PaymentDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: autorecover-payment-dlq
+      MessageRetentionPeriod: 1209600
+
+  PaymentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: autorecover-payment-queue
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn:
+          Fn::GetAtt:
+            - PaymentDeadLetterQueue
+            - Arn
+        maxReceiveCount: 3
+
+  PaymentServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: autorecover-payment-service
+      Description: Asynchronous SQS payment processor updating orders and inventory reservations.
+      CodeUri: ../workload/payment_service/
+      Handler: app.handler.lambda_handler
+      Timeout: 30
+      Environment:
+        Variables:
+          SERVICE_ID: payment-service
+          ORDERS_TABLE:
+            Ref: OrdersTable
+          IDEMPOTENCY_TABLE:
+            Ref: PaymentIdempotencyTable
+          INVENTORY_FUNCTION_ARN:
+            Fn::GetAtt:
+              - InventoryServiceAFunction
+              - Arn
+          IDEMPOTENCY_EXPIRES_AFTER_SECONDS: '86400'
+          SIMULATED_OUTCOME:
+            Ref: PaymentSimulatedOutcome
+          SIMULATED_FAILURE_RATE_PERCENT:
+            Ref: PaymentSimulatedFailureRatePercent
+      Policies:
+        - Statement:
+            - Sid: OrdersConditionalUpdates
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource:
+                Fn::GetAtt:
+                  - OrdersTable
+                  - Arn
+            - Sid: PaymentIdempotencyPersistence
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource:
+                Fn::GetAtt:
+                  - PaymentIdempotencyTable
+                  - Arn
+            - Sid: InvokeInventoryService
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                Fn::GetAtt:
+                  - InventoryServiceAFunction
+                  - Arn
+      Events:
+        PaymentQueueEvent:
+          Type: SQS
+          Properties:
+            Queue:
+              Fn::GetAtt:
+                - PaymentQueue
+                - Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
 Outputs:
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
@@ -748,3 +859,34 @@ Outputs:
     Description: API Gateway endpoint for the Control-Plane Incident Management API
     Value:
       Fn::Sub: "https://${ControlPlaneApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+
+  PaymentIdempotencyTableName:
+    Description: Powertools DynamoDB idempotency table for Payment Service
+    Value:
+      Ref: PaymentIdempotencyTable
+
+  PaymentQueueUrl:
+    Description: SQS payment queue URL
+    Value:
+      Ref: PaymentQueue
+
+  PaymentQueueArn:
+    Description: SQS payment queue ARN
+    Value:
+      Fn::GetAtt:
+        - PaymentQueue
+        - Arn
+
+  PaymentDeadLetterQueueArn:
+    Description: SQS payment dead-letter queue ARN
+    Value:
+      Fn::GetAtt:
+        - PaymentDeadLetterQueue
+        - Arn
+
+  PaymentServiceArn:
+    Description: ARN of Payment Service Lambda
+    Value:
+      Fn::GetAtt:
+        - PaymentServiceFunction
+        - Arn
