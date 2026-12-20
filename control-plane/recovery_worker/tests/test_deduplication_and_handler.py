@@ -264,6 +264,11 @@ def test_sam_template_defines_monitoring_alarms_eventbridge_and_dlq() -> None:
     assert "MonitoringEventDLQ" in resources
     assert "MonitoringEventDLQPolicy" in resources
     assert "RecoveryWorkerEventBridgePermission" in resources
-    assert resources["RecoveryWorkerFunction"]["Properties"]["Timeout"] == 30
-    assert resources["RecoveryWorkerFunction"]["Properties"]["Environment"]["Variables"]["LEASE_SECONDS"] == "60"
+    worker_props = resources["RecoveryWorkerFunction"]["Properties"]
+    assert 30 <= worker_props["Timeout"] <= 60
+    assert worker_props["MemorySize"] >= 512
+    assert worker_props["Environment"]["Variables"]["LEASE_SECONDS"] == "60"
+    assert "WORKLOAD_CHECKOUT_URL" in worker_props["Environment"]["Variables"]
     assert "EventDeduplicationTable" in resources
+    assert "PoliciesTable" in resources
+    assert "PolicyGuardrailsTable" in resources

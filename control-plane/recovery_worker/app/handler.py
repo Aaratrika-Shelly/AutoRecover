@@ -14,8 +14,23 @@ from app.event_normalizer import (
     UnsupportedMonitoringEventError,
     normalize_eventbridge_alarm,
 )
+from app.orchestrator import OrchestrationOutcome, RecoveryOrchestrator
 
 EventProcessor = Callable[[NormalisedIncidentEvent], Any]
+_CACHED_ORCHESTRATOR: RecoveryOrchestrator | None = None
+
+
+def _get_orchestrator(settings: WorkerSettings) -> RecoveryOrchestrator:
+    global _CACHED_ORCHESTRATOR
+    if _CACHED_ORCHESTRATOR is None:
+        _CACHED_ORCHESTRATOR = RecoveryOrchestrator.create(settings=settings)
+    return _CACHED_ORCHESTRATOR
+
+
+def reset_cached_orchestrator() -> None:
+    """Clear the cached warm-start orchestrator (intended for unit tests)."""
+    global _CACHED_ORCHESTRATOR
+    _CACHED_ORCHESTRATOR = None
 
 
 class _JsonFormatter(logging.Formatter):
@@ -45,22 +60,6 @@ def _configure_logger(level: str) -> logging.Logger:
     return logger
 
 
-def _default_ingestion_processor(event: NormalisedIncidentEvent) -> None:
-    """Default downstream sink until Issue #15 attaches full orchestration."""
-    logging.getLogger("autorecover.recovery_worker").info(
-        "Normalized monitoring event ready for orchestration",
-        extra={
-            "structured_fields": {
-                "event_id": event.event_id,
-                "root_service": event.root_service,
-                "failure_type": event.failure_type,
-                "severity": event.severity,
-                "deduplication_key": event.deduplication_key,
-            }
-        },
-    )
-
-
 def lambda_handler(
     event: dict[str, Any],
     context: Any = None,
@@ -68,8 +67,9 @@ def lambda_handler(
     settings: WorkerSettings | None = None,
     deduplicator: DynamoDBEventDeduplicator | None = None,
     processor: EventProcessor | None = None,
+    orchestrator: RecoveryOrchestrator | None = None,
 ) -> dict[str, Any]:
-    """Ingest, validate, normalize, and deduplicate EventBridge alarm events."""
+    """Ingest, validate, normalize, deduplicate, and orchestrate recovery events."""
     active_settings = settings or WorkerSettings.from_env()
     logger = _configure_logger(active_settings.log_level)
     request_id = getattr(context, "aws_request_id", None) or f"req-{uuid4().hex[:8]}"
@@ -128,9 +128,20 @@ def lambda_handler(
             reason="Duplicate or actively leased event within deduplication window",
         ).model_dump()
 
-    active_processor = processor or _default_ingestion_processor
+    orchestration_result: dict[str, Any] | None = None
     try:
-        active_processor(normalized)
+        if processor is not None:
+            result = processor(normalized)
+            if isinstance(result, OrchestrationOutcome):
+                orchestration_result = result.model_dump()
+        else:
+            active_orchestrator = orchestrator or (
+                _get_orchestrator(active_settings)
+                if settings is None
+                else RecoveryOrchestrator.create(settings=active_settings)
+            )
+            outcome = active_orchestrator.process_event(normalized)
+            orchestration_result = outcome.model_dump()
     except Exception as exc:
         logger.error(
             "Downstream event processing failed; releasing deduplication lease for retry",
@@ -160,4 +171,5 @@ def lambda_handler(
         event_id=normalized.event_id,
         deduplication_key=normalized.deduplication_key,
         normalized_event=normalized,
+        orchestration=orchestration_result,
     ).model_dump()
