@@ -15,6 +15,16 @@ Parameters:
       - INFO
       - WARNING
       - ERROR
+  DashboardApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Secret API key required for dashboard read endpoints (X-Dashboard-API-Key).
+  OperatorApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Secret API key required for operator endpoints (X-Operator-API-Key).
 
 Globals:
   Function:
@@ -477,6 +487,160 @@ Resources:
           - AlarmStateChangeRule
           - Arn
 
+  IncidentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-incidents
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: incident_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: updated_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: incident_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-status-updated
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: updated_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  AuditLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-audit-logs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: incident_id
+          AttributeType: S
+        - AttributeName: occurred_at#audit_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: incident_id
+          KeyType: HASH
+        - AttributeName: occurred_at#audit_id
+          KeyType: RANGE
+
+  RecoveryActionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-recovery-actions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: action_id
+          AttributeType: S
+        - AttributeName: incident_id
+          AttributeType: S
+        - AttributeName: requested_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: action_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-incident-id
+          KeySchema:
+            - AttributeName: incident_id
+              KeyType: HASH
+            - AttributeName: requested_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  ControlPlaneApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: autorecover-control-plane-api
+      StageName: Prod
+
+  IncidentManagementApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: autorecover-incident-management-api
+      Description: Read-only dashboard API for incidents, audit timelines, and recovery action history.
+      CodeUri: ../control-plane/api/
+      Handler: app.main.lambda_handler
+      Timeout: 15
+      Environment:
+        Variables:
+          INCIDENTS_TABLE:
+            Ref: IncidentsTable
+          AUDIT_LOGS_TABLE:
+            Ref: AuditLogsTable
+          RECOVERY_ACTIONS_TABLE:
+            Ref: RecoveryActionsTable
+          INCIDENTS_STATUS_GSI: gsi-status-updated
+          ACTIONS_INCIDENT_GSI: gsi-incident-id
+          DASHBOARD_API_KEY:
+            Ref: DashboardApiKey
+          OPERATOR_API_KEY:
+            Ref: OperatorApiKey
+      Policies:
+        - Statement:
+            - Sid: ReadIncidentsAndStatusGsi
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - Fn::GetAtt:
+                    - IncidentsTable
+                    - Arn
+                - Fn::Sub: "${IncidentsTable.Arn}/index/gsi-status-updated"
+            - Sid: ReadAuditLogs
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                Fn::GetAtt:
+                  - AuditLogsTable
+                  - Arn
+            - Sid: ReadRecoveryActionsAndIncidentGsi
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - Fn::GetAtt:
+                    - RecoveryActionsTable
+                    - Arn
+                - Fn::Sub: "${RecoveryActionsTable.Arn}/index/gsi-incident-id"
+      Events:
+        ListIncidents:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/incidents
+            Method: GET
+        GetIncidentDetail:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/incidents/{incident_id}
+            Method: GET
+        ListIncidentActions:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/incidents/{incident_id}/actions
+            Method: GET
+        GetRecoveryAction:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/recovery/actions/{action_id}
+            Method: GET
+
 Outputs:
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
@@ -557,3 +721,30 @@ Outputs:
     Description: URL of EventBridge monitoring dead-letter queue
     Value:
       Ref: MonitoringEventDLQ
+
+  IncidentsTableName:
+    Description: Control-plane DynamoDB incidents table name
+    Value:
+      Ref: IncidentsTable
+
+  AuditLogsTableName:
+    Description: Control-plane append-only DynamoDB audit logs table name
+    Value:
+      Ref: AuditLogsTable
+
+  RecoveryActionsTableName:
+    Description: Control-plane DynamoDB recovery actions table name
+    Value:
+      Ref: RecoveryActionsTable
+
+  IncidentManagementApiFunctionArn:
+    Description: Incident Management API Lambda ARN
+    Value:
+      Fn::GetAtt:
+        - IncidentManagementApiFunction
+        - Arn
+
+  ControlPlaneApiUrl:
+    Description: API Gateway endpoint for the Control-Plane Incident Management API
+    Value:
+      Fn::Sub: "https://${ControlPlaneApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
