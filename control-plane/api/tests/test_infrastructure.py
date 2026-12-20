@@ -143,3 +143,48 @@ def test_incident_api_lambda_is_isolated_on_control_plane_api_with_least_privile
     assert "dynamodb:Scan" not in statements["RecoveryActionsReadAndGuardrailReserve"]["Action"]
     assert "dynamodb:Scan" not in statements["EvaluationRunsAndModeGsi"]["Action"]
     assert statements["InvokeWorkerAndStandbyHealth"]["Action"] == ["lambda:InvokeFunction"]
+
+
+def test_shared_deployment_parameters_outputs_iam_and_docs() -> None:
+    tpl = _load_template()
+    params = tpl["Parameters"]
+    assert {"Environment", "LogLevel", "VerificationSku", "RecoveryCooldownSeconds", "RecoveryMaxRetries", "DashboardApiKey", "OperatorApiKey"}.issubset(params.keys())
+    assert params["DashboardApiKey"]["NoEcho"] is True
+    assert params["DashboardApiKey"]["Default"] == ""
+    assert params["OperatorApiKey"]["NoEcho"] is True
+    assert params["OperatorApiKey"]["Default"] == ""
+
+    resources = tpl["Resources"]
+    for fn_name in ("InventoryServiceAFunction", "InventoryServiceBFunction"):
+        fn_res = resources[fn_name]
+        assert "DependsOn" not in fn_res
+        env_vars = fn_res["Properties"]["Environment"]["Variables"]
+        assert env_vars["INVENTORY_TABLE"] == {"Ref": "InventoryTable"}
+        assert env_vars["RESERVATIONS_TABLE"] == {"Ref": "ReservationsTable"}
+
+    # Ensure zero wildcard IAM resources across all Lambda functions in the integrated template.
+    for res_name, res in resources.items():
+        if res.get("Type") != "AWS::Serverless::Function":
+            continue
+        for policy in res["Properties"].get("Policies", []):
+            if isinstance(policy, dict) and "Statement" in policy:
+                stmts = policy["Statement"]
+                if isinstance(stmts, dict):
+                    stmts = [stmts]
+                for stmt in stmts:
+                    assert stmt["Resource"] != "*", f"Wildcard IAM resource in {res_name}"
+
+    outputs = tpl["Outputs"]
+    assert {
+        "DeploymentEnvironment",
+        "ControlPlaneApiUrl",
+        "OrderServiceApiUrl",
+        "WorkloadCheckoutUrl",
+        "RoutingConfigTableName",
+        "EvaluationRunsTableName",
+    }.issubset(outputs.keys())
+
+    repo_root = Path(__file__).resolve().parents[3]
+    assert (repo_root / "infrastructure" / "samconfig.toml").is_file()
+    assert (repo_root / "frontend" / "amplify.yml").is_file()
+    assert (repo_root / "docs" / "deployment.md").is_file()

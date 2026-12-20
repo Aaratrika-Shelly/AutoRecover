@@ -335,3 +335,8 @@ This comparison allows us to demonstrate the actual reduction in failed requests
 
 ---
 
+## Deployment
+
+See [docs/deployment.md](docs/deployment.md) for the complete AWS SAM backend deployment workflow, parameter reference, DynamoDB seeding instructions, AWS Amplify frontend setup, and cleanup guide.
+
+
