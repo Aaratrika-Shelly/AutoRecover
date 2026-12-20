@@ -25,6 +25,7 @@ Even where both planes share `/api/v1` path conventions, public HTTP routes are 
 | `GET /api/v1/dependency-graph` | Control Plane | `FastAPI Recovery API` | Retrieve nodes and directed edges |
 | `GET /api/v1/incidents` | Control Plane | `FastAPI Recovery API` | Paginated incident list |
 | `GET /api/v1/incidents/{incident_id}` | Control Plane | `FastAPI Recovery API` | Incident detail + audit timeline |
+| `GET /api/v1/incidents/{incident_id}/actions` | Control Plane | `FastAPI Recovery API` | Paginated recovery action history for an incident |
 | `GET /api/v1/routing/inventory` | Control Plane | `FastAPI Recovery API` | Read-only current routing configuration |
 | `POST /api/v1/recovery/actions` | Control Plane | `FastAPI Recovery API` | Operator-triggered recovery action (`202`) |
 | `GET /api/v1/recovery/actions/{action_id}` | Control Plane | `FastAPI Recovery API` | Retrieve recovery action execution status |
@@ -38,8 +39,8 @@ Even where both planes share `/api/v1` path conventions, public HTTP routes are 
 | Tier | Endpoints / Operations | Auth Mechanism (MVP) |
 |---|---|---|
 | **Public Workload API** | `GET /health`, `POST /api/v1/checkout`, `GET /api/v1/orders/{order_id}` | Unauthenticated for demo checkout and local `asyncio` + `httpx` load generator |
-| **Dashboard Read APIs** | `GET /api/v1/health`, `/services`, `/dependency-graph`, `/incidents*`, `/routing/inventory`, `/recovery/actions/{action_id}`, `/metrics` | Lightweight API key or session auth checked by FastAPI middleware / API Gateway; Next.js proxies requests server-side so secrets are **never** embedded in browser code |
-| **Operator Control APIs** | `POST /api/v1/recovery/actions`, `POST /api/v1/simulations/flash-sale` *(optional)* | Authenticated operator API key / authorizer required |
+| **Dashboard Read APIs** | `GET /api/v1/health`, `/services`, `/dependency-graph`, `/incidents*`, `/routing/inventory`, `/recovery/actions/{action_id}`, `/metrics` | Fail-closed API key (`X-Dashboard-API-Key` or `X-Operator-API-Key`) checked with constant-time comparison by FastAPI; Next.js proxies requests server-side so secrets are **never** embedded in browser code |
+| **Operator Control APIs** | `POST /api/v1/recovery/actions`, `POST /api/v1/simulations/flash-sale` *(optional)* | Authenticated operator API key (`X-Operator-API-Key`) required; dashboard-only keys receive `403 FORBIDDEN` |
 | **Internal Workload Lambdas** | `Inventory Router`, `Inventory A`, `Inventory B`, `Payment Service` | **Not exposed on public API Gateway.** Invoked service-to-service via AWS IAM (`lambda:InvokeFunction` or SQS event source mapping) |
 | **Control-Plane Worker** | `Recovery Worker` | AWS IAM execution role for CloudWatch, EventBridge, DynamoDB, and `lambda:InvokeFunction` |
 | **Simulator Admin API (Proposed)** | `POST /api/v1/simulation/faults` | `X-Admin-Api-Key`; protected administrative endpoint, pending implementation |
@@ -169,7 +170,14 @@ Response (`200 OK`):
 ### 4.4 List Incidents
 `GET /api/v1/incidents`
 
-Optional query parameters: `status`, `root_service`, `limit` (default `20`), `next_token` (DynamoDB cursor).
+Optional query parameters:
+- `status`: filter by canonical `IncidentStatus` (queries that single partition of `gsi-status-updated`).
+- `root_service`: canonical affected-service filter (applied to the bounded query result set).
+- `severity`: optional `LOW | MEDIUM | HIGH | CRITICAL` filter (applied to the bounded query result set; never triggers a table scan).
+- `limit`: default `20`, minimum `1`, maximum `100`.
+- `next_token`: opaque base64url continuation cursor returned by a previous page.
+
+Because secondary filters (`root_service`, `severity`) apply strictly after bounded GSI `Query` retrieval, a filtered page may contain fewer than `limit` items while `next_token` is non-null.
 
 Response (`200 OK`):
 ```json
@@ -268,6 +276,8 @@ Response (`200 OK`):
 
 Automated EventBridge recovery executes inside `Recovery Worker` without calling this endpoint.
 
+> **Implementation dependency:** This endpoint is intentionally not implemented in Issue #16 until the Recovery Policy Engine (`#14`) and Recovery Worker (`#15`) workflow are merged, ensuring manual actions never bypass policy evaluation or safety guardrails.
+
 Request:
 ```json
 {
@@ -305,7 +315,38 @@ Response (`200 OK`):
   "requested_at": "2026-12-18T09:01:00Z",
   "started_at": "2026-12-18T09:01:00Z",
   "completed_at": "2026-12-18T09:01:02Z",
-  "message": "Opened inventory-a circuit breaker, verified inventory-b health, and updated active_inventory to inventory-b"
+  "message": "Opened inventory-a circuit breaker, verified inventory-b health, and updated active_inventory to inventory-b",
+  "suppression_reason": null
+}
+```
+
+### 4.8.1 List Recovery Actions for an Incident
+`GET /api/v1/incidents/{incident_id}/actions`
+
+Optional query parameters: `limit` (default `20`, max `100`), `next_token`. Returns `404 NOT_FOUND` if `incident_id` does not exist. Queries `autorecover-recovery-actions` via `gsi-incident-id` (`PK: incident_id`, `SK: requested_at` descending) and exposes both execution attempts (`attempt_number >= 1`) and suppressed policy evaluations (`status: "REJECTED"`, `attempt_number: 0`, `suppression_reason`).
+
+Response (`200 OK`):
+```json
+{
+  "incident_id": "inc-001",
+  "actions": [
+    {
+      "action_id": "act-001",
+      "incident_id": "inc-001",
+      "policy_id": "pol-inventory-failover",
+      "action_type": "INVENTORY_FAILOVER",
+      "target_service": "inventory-b",
+      "status": "SUCCEEDED",
+      "attempt_number": 1,
+      "idempotency_key": "inc-001:INVENTORY_FAILOVER:attempt-1",
+      "requested_at": "2026-12-18T09:01:00Z",
+      "started_at": "2026-12-18T09:01:00Z",
+      "completed_at": "2026-12-18T09:01:02Z",
+      "message": "Opened inventory-a circuit breaker, verified inventory-b health, and updated active_inventory to inventory-b",
+      "suppression_reason": null
+    }
+  ],
+  "next_token": null
 }
 ```
 
