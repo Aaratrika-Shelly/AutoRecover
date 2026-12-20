@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# AWS SAM build artifacts
+.aws-sam/
+run_*.json
