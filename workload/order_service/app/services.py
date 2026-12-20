@@ -81,7 +81,7 @@ class MockInventoryRouter:
             items=request.items,
         )
 
-    def release_reservation(self, reservation_id: str):
+    def release_reservation(self, reservation_id: str, order_id: str):
 
         if reservation_id not in self.reservations:
             raise InventoryError(
@@ -211,7 +211,7 @@ class OrderService:
         reservation_request = InventoryReservationRequest(
             order_id=order_id,
             items=request.items,
-            idempotency_key=request.idempotency_key,
+            idempotency_key=f"{order_id}-reservation",
         )
 
         try:
@@ -237,6 +237,7 @@ class OrderService:
             "status": "PENDING_PAYMENT",
             "idempotency_key": request.idempotency_key,
             "request_hash": request_hash,
+            "message": "Order accepted for asynchronous payment processing",
         }
 
         # 7. Persist the order.
@@ -247,7 +248,8 @@ class OrderService:
 
             try:
                 self.inventory_router.release_reservation(
-                    reservation.reservation_id
+                    reservation.reservation_id,
+                    order_id,
                 )
 
             except Exception as rollback_error:
