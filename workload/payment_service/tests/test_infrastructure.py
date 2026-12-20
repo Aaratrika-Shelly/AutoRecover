@@ -1,25 +1,78 @@
 """SAM infrastructure validation tests for Payment Service deployment."""
 
 from pathlib import Path
+from typing import Any
+
 import yaml
 
 
-def _load_template() -> dict:
+class _CloudFormationLoader(yaml.SafeLoader):
+    """PyYAML SafeLoader supporting CloudFormation short-form intrinsic tags."""
+
+
+def _construct_ref(loader: yaml.SafeLoader, node: yaml.Node) -> dict[str, Any]:
+    return {"Ref": loader.construct_scalar(node)}
+
+
+def _construct_getatt(loader: yaml.SafeLoader, node: yaml.Node) -> dict[str, Any]:
+    if isinstance(node, yaml.ScalarNode):
+        return {"Fn::GetAtt": loader.construct_scalar(node).split(".", 1)}
+    return {"Fn::GetAtt": loader.construct_sequence(node)}
+
+
+def _construct_fn(fn_name: str):
+    def _constructor(loader: yaml.SafeLoader, node: yaml.Node) -> dict[str, Any]:
+        if isinstance(node, yaml.ScalarNode):
+            return {fn_name: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {fn_name: loader.construct_sequence(node)}
+        return {fn_name: loader.construct_mapping(node)}
+
+    return _constructor
+
+
+_CloudFormationLoader.add_constructor("!Ref", _construct_ref)
+_CloudFormationLoader.add_constructor("!GetAtt", _construct_getatt)
+for _tag, _fn in [
+    ("!Base64", "Fn::Base64"),
+    ("!Cidr", "Fn::Cidr"),
+    ("!FindInMap", "Fn::FindInMap"),
+    ("!GetAZs", "Fn::GetAZs"),
+    ("!ImportValue", "Fn::ImportValue"),
+    ("!Join", "Fn::Join"),
+    ("!Select", "Fn::Select"),
+    ("!Split", "Fn::Split"),
+    ("!Sub", "Fn::Sub"),
+    ("!Transform", "Fn::Transform"),
+    ("!And", "Fn::And"),
+    ("!Equals", "Fn::Equals"),
+    ("!If", "Fn::If"),
+    ("!Not", "Fn::Not"),
+    ("!Or", "Fn::Or"),
+]:
+    _CloudFormationLoader.add_constructor(_tag, _construct_fn(_fn))
+
+
+def _load_template() -> dict[str, Any]:
     template_path = Path(__file__).resolve().parents[3] / "infrastructure" / "template.yaml"
     assert template_path.exists()
     raw = template_path.read_text(encoding="utf-8")
-    # Preserve standard YAML intrinsic syntax (Ref:, Fn::GetAtt:) used by this repo.
-    assert "!Ref " not in raw
-    assert "!GetAtt " not in raw
-    return yaml.safe_load(raw)
+    return yaml.load(raw, Loader=_CloudFormationLoader)
 
 
-def test_existing_inventory_resources_preserved() -> None:
+def test_existing_resources_from_main_preserved() -> None:
     resources = _load_template()["Resources"]
-    assert "InventoryTable" in resources
-    assert "ReservationsTable" in resources
-    assert "InventoryServiceAFunction" in resources
-    assert "InventoryServiceBFunction" in resources
+    assert {
+        "InventoryTable",
+        "ReservationsTable",
+        "OrdersTable",
+        "IdempotencyTable",
+        "InventoryServiceAFunction",
+        "InventoryServiceBFunction",
+        "RoutingConfigTable",
+        "InventoryRouterFunction",
+        "OrderServiceFunction",
+    }.issubset(resources.keys())
 
 
 def test_orders_and_idempotency_tables_configured_correctly() -> None:
@@ -59,11 +112,16 @@ def test_sqs_queue_visibility_timeout_and_dlq_configured() -> None:
 
 def test_payment_lambda_uses_sqs_partial_batch_and_least_privilege_iam() -> None:
     resources = _load_template()["Resources"]
-    fn = resources["PaymentServiceFunction"]["Properties"]
+    payment_resource = resources["PaymentServiceFunction"]
+    assert "DependsOn" not in payment_resource
 
+    fn = payment_resource["Properties"]
     assert fn["CodeUri"] == "../workload/payment_service/"
     assert fn["Handler"] == "app.handler.lambda_handler"
-    assert fn["Environment"]["Variables"]["INVENTORY_FUNCTION_ARN"] == {
+    env_vars = fn["Environment"]["Variables"]
+    assert env_vars["ORDERS_TABLE"] == {"Ref": "OrdersTable"}
+    assert env_vars["IDEMPOTENCY_TABLE"] == {"Ref": "PaymentIdempotencyTable"}
+    assert env_vars["INVENTORY_FUNCTION_ARN"] == {
         "Fn::GetAtt": ["InventoryServiceAFunction", "Arn"]
     }
 
