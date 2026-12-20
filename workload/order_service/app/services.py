@@ -105,11 +105,15 @@ class OrderService:
         order_repository=None
     ):
         self.inventory_router = (
-            inventory_router or MockInventoryRouter()
+            inventory_router
+            if inventory_router is not None
+            else MockInventoryRouter()
         )
 
         self.order_repository = (
-            order_repository or InMemoryOrderRepository()
+            order_repository
+            if order_repository is not None
+            else InMemoryOrderRepository()
         )
 
     @staticmethod
@@ -141,7 +145,7 @@ class OrderService:
         # 1. Calculate request fingerprint.
         request_hash = self.generate_request_hash(request)
 
-        # 2. Check for an existing checkout.
+        # 2. Check whether this key has already been used.
         existing_order = (
             self.order_repository.get_order_by_idempotency_key(
                 request.customer_id,
@@ -156,23 +160,73 @@ class OrderService:
                     "Idempotency key was reused with a different request"
                 )
 
-            return existing_order
+            status = existing_order.get(
+                "idempotency_status",
+                existing_order.get("status")
+            )
+
+            if status == "COMPLETED":
+                return existing_order
+
+            if status != "FAILED":
+                raise IdempotencyConflictError(
+                    "A checkout with this idempotency key is already in progress."
+                )
 
         # 3. Generate order ID.
         order_id = f"order-{uuid4().hex[:12]}"
 
-        # 4. Reserve inventory.
+        # 4. Atomically claim the idempotency key.
+        claimed = self.order_repository.claim_idempotency(
+            request.customer_id,
+            request.idempotency_key,
+            request_hash,
+            order_id
+        )
+
+        if not claimed:
+
+            # Another request may have claimed the key simultaneously.
+            existing_order = (
+                self.order_repository.get_order_by_idempotency_key(
+                    request.customer_id,
+                    request.idempotency_key
+                )
+            )
+
+            if existing_order:
+                if existing_order["request_hash"] != request_hash:
+                    raise IdempotencyConflictError(
+                        "Idempotency key was reused with a different request"
+                    )
+
+                if existing_order.get("idempotency_status") == "COMPLETED":
+                    return existing_order
+
+            raise IdempotencyConflictError(
+                "Checkout is already being processed."
+            )
+
+        # 5. Reserve inventory.
         reservation_request = InventoryReservationRequest(
             order_id=order_id,
             items=request.items,
             idempotency_key=request.idempotency_key,
         )
 
-        reservation = self.inventory_router.reserve_inventory(
-            reservation_request
-        )
+        try:
+            reservation = self.inventory_router.reserve_inventory(
+                reservation_request
+            )
 
-        # 5. Construct the order.
+        except Exception:
+            self.order_repository.mark_idempotency_failed(
+                request.customer_id,
+                request.idempotency_key
+            )
+            raise
+
+        # 6. Construct the order.
         order_record = {
             "order_id": order_id,
             "customer_id": request.customer_id,
@@ -185,13 +239,12 @@ class OrderService:
             "request_hash": request_hash,
         }
 
-        # 6. Persist the order.
+        # 7. Persist the order.
         try:
             return self.order_repository.save_order(order_record)
 
         except Exception as persistence_error:
 
-            # 7. Persistence failed: compensate by releasing inventory.
             try:
                 self.inventory_router.release_reservation(
                     reservation.reservation_id
@@ -203,6 +256,12 @@ class OrderService:
                     f"Inventory rollback also failed: {rollback_error}. "
                     f"Reservation ID: {reservation.reservation_id}"
                 ) from rollback_error
+
+            finally:
+                self.order_repository.mark_idempotency_failed(
+                    request.customer_id,
+                    request.idempotency_key
+                )
 
             raise OrderPersistenceError(
                 "Order could not be saved. Inventory reservation "

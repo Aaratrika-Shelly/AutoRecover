@@ -4,12 +4,6 @@ from typing import Optional
 
 
 class OrderRepository(ABC):
-    """
-    Abstract interface for order persistence.
-
-    Implementations may use DynamoDB, an in-memory store,
-    or another database.
-    """
 
     @abstractmethod
     def save_order(self, order: dict) -> dict:
@@ -21,6 +15,26 @@ class OrderRepository(ABC):
 
     @abstractmethod
     def get_order_by_idempotency_key(
-        self, idempotency_key: str
+        self,
+        customer_id: str,
+        idempotency_key: str
     ) -> Optional[dict]:
+        pass
+
+    @abstractmethod
+    def claim_idempotency(
+        self,
+        customer_id: str,
+        idempotency_key: str,
+        request_hash: str,
+        order_id: str
+    ) -> bool:
+        pass
+
+    @abstractmethod
+    def mark_idempotency_failed(
+        self,
+        customer_id: str,
+        idempotency_key: str
+    ):
         pass
