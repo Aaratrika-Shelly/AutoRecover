@@ -2,8 +2,8 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
 Description: >
-  AutoRecover workload inventory services (Primary A and Warm Standby B),
-  shared DynamoDB tables, and Dynamic Inventory Router.
+  AutoRecover workload services including Inventory A/B,
+  Dynamic Inventory Router, and production Order Service.
 
 Parameters:
   LogLevel:
@@ -63,6 +63,33 @@ Resources:
           Projection:
             ProjectionType: ALL
 
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-orders
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-idempotency
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: idempotency_lookup
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idempotency_lookup
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
   InventoryServiceAFunction:
     Type: AWS::Serverless::Function
     DependsOn:
@@ -70,7 +97,7 @@ Resources:
       - ReservationsTable
     Properties:
       FunctionName: autorecover-inventory-a
-      Description: Primary Inventory Service A sharing authoritative DynamoDB inventory state.
+      Description: Primary Inventory Service A.
       CodeUri: ../workload/inventory_service/
       Handler: app.handler.lambda_handler
       ReservedConcurrentExecutions: 5
@@ -91,7 +118,7 @@ Resources:
       - ReservationsTable
     Properties:
       FunctionName: autorecover-inventory-b
-      Description: Warm-standby Inventory Service B sharing authoritative DynamoDB inventory state.
+      Description: Warm-standby Inventory Service B.
       CodeUri: ../workload/inventory_service/
       Handler: app.handler.lambda_handler
       Environment:
@@ -142,6 +169,47 @@ Resources:
                 - !GetAtt InventoryServiceAFunction.Arn
                 - !GetAtt InventoryServiceBFunction.Arn
 
+  OrderServiceFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - OrdersTable
+      - IdempotencyTable
+      - InventoryRouterFunction
+    Properties:
+      FunctionName: autorecover-order-service
+      Description: Production checkout and order management service.
+      CodeUri: ../workload/order_service/
+      Handler: app.main.lambda_handler
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          APP_ENV: production
+          ORDERS_TABLE: !Ref OrdersTable
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+          INVENTORY_ROUTER_FUNCTION: !Ref InventoryRouterFunction
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IdempotencyTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt InventoryRouterFunction.Arn
+      Events:
+        CheckoutApi:
+          Type: Api
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+        RootApi:
+          Type: Api
+          Properties:
+            Path: /
+            Method: ANY
+
 Outputs:
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
@@ -166,3 +234,19 @@ Outputs:
   InventoryRouterFunctionName:
     Description: Dynamic Inventory Router Lambda
     Value: !Ref InventoryRouterFunction
+
+  OrdersTableName:
+    Description: Order persistence DynamoDB table
+    Value: !Ref OrdersTable
+
+  IdempotencyTableName:
+    Description: Idempotency DynamoDB table
+    Value: !Ref IdempotencyTable
+
+  OrderServiceFunctionArn:
+    Description: Production Order Service Lambda ARN
+    Value: !GetAtt OrderServiceFunction.Arn
+
+  OrderServiceApiUrl:
+    Description: API Gateway endpoint for the Order Service
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
