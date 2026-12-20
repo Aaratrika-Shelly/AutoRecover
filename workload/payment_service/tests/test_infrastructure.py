@@ -122,7 +122,7 @@ def test_payment_lambda_uses_sqs_partial_batch_and_least_privilege_iam() -> None
     assert env_vars["ORDERS_TABLE"] == {"Ref": "OrdersTable"}
     assert env_vars["IDEMPOTENCY_TABLE"] == {"Ref": "PaymentIdempotencyTable"}
     assert env_vars["INVENTORY_FUNCTION_ARN"] == {
-        "Fn::GetAtt": ["InventoryServiceAFunction", "Arn"]
+        "Fn::GetAtt": ["InventoryRouterFunction", "Arn"]
     }
 
     # No public API Gateway route on Payment Service.
@@ -136,6 +136,7 @@ def test_payment_lambda_uses_sqs_partial_batch_and_least_privilege_iam() -> None
 
     statements = fn["Policies"][0]["Statement"]
     actions_by_sid = {stmt["Sid"]: set(stmt["Action"]) for stmt in statements}
+    resources_by_sid = {stmt["Sid"]: stmt["Resource"] for stmt in statements}
     assert actions_by_sid["OrdersConditionalUpdates"] == {
         "dynamodb:GetItem",
         "dynamodb:UpdateItem",
@@ -147,6 +148,9 @@ def test_payment_lambda_uses_sqs_partial_batch_and_least_privilege_iam() -> None
         "dynamodb:DeleteItem",
     }
     assert actions_by_sid["InvokeInventoryService"] == {"lambda:InvokeFunction"}
+    assert resources_by_sid["InvokeInventoryService"] == {
+        "Fn::GetAtt": ["InventoryRouterFunction", "Arn"]
+    }
 
     # No wildcard IAM resources.
     for stmt in statements:
