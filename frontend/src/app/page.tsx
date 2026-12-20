@@ -1,8 +1,9 @@
-import { Activity, AlertTriangle, Network } from "lucide-react";
+import { Activity, AlertTriangle } from "lucide-react";
 
 import { DashboardShell } from "@/components/layout/DashboardShell";
 import { DashboardSlotPlaceholder } from "@/components/placeholders/DashboardSlotPlaceholder";
 import { SimulationControlsPanel } from "@/components/simulation/SimulationControlsPanel";
+import { ServiceTopologyPanel } from "@/components/topology/ServiceTopologyPanel";
 
 export default function HomePage() {
   return (
@@ -10,14 +11,7 @@ export default function HomePage() {
       <div className="space-y-6">
         <SimulationControlsPanel />
 
-        <DashboardSlotPlaceholder
-          id="topology"
-          title="Service Dependency Topology"
-          description="Interactive React Flow graph of workload services, active/inactive routing paths, and blast-radius highlighting."
-          taskLabel="Frontend Task 2 (#20)"
-          icon={<Network size={16} className="text-blue-400" />}
-          minHeightClass="min-h-[360px]"
-        />
+        <ServiceTopologyPanel />
 
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
           <DashboardSlotPlaceholder
