@@ -147,27 +147,32 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: autorecover-inventory-router
-      Description: Routes inventory requests to the active inventory service.
+      Description: Internal Lambda that routes inventory requests to the configured active target.
       CodeUri: ../workload/inventory_router/
       Handler: app.handler.lambda_handler
       Environment:
         Variables:
-          ROUTING_TABLE: !Ref RoutingConfigTable
-          INVENTORY_A_FUNCTION: !GetAtt InventoryServiceAFunction.Arn
-          INVENTORY_B_FUNCTION: !GetAtt InventoryServiceBFunction.Arn
-          LOG_LEVEL: !Ref LogLevel
+          ROUTING_CONFIG_TABLE:
+            Ref: RoutingConfigTable
+          INVENTORY_A_FUNCTION:
+            Ref: InventoryServiceAFunction
+          INVENTORY_B_FUNCTION:
+            Ref: InventoryServiceBFunction
       Policies:
+        - DynamoDBReadPolicy:
+            TableName:
+              Ref: RoutingConfigTable
         - Statement:
-            - Effect: Allow
-              Action:
-                - dynamodb:GetItem
-              Resource: !GetAtt RoutingConfigTable.Arn
-            - Effect: Allow
-              Action:
-                - lambda:InvokeFunction
-              Resource:
-                - !GetAtt InventoryServiceAFunction.Arn
-                - !GetAtt InventoryServiceBFunction.Arn
+            Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+            Resource:
+              - Fn::GetAtt:
+                  - InventoryServiceAFunction
+                  - Arn
+              - Fn::GetAtt:
+                  - InventoryServiceBFunction
+                  - Arn
 
   OrderServiceFunction:
     Type: AWS::Serverless::Function
@@ -228,12 +233,16 @@ Outputs:
     Value: !GetAtt InventoryServiceBFunction.Arn
 
   RoutingConfigTableName:
-    Description: Routing configuration DynamoDB table
+    Description: Shared inventory routing configuration table
     Value: !Ref RoutingConfigTable
 
   InventoryRouterFunctionName:
     Description: Dynamic Inventory Router Lambda
     Value: !Ref InventoryRouterFunction
+
+  InventoryRouterArn:
+    Description: ARN of internal Inventory Router Lambda
+    Value: !GetAtt InventoryRouterFunction.Arn
 
   OrdersTableName:
     Description: Order persistence DynamoDB table

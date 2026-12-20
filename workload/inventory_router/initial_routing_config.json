@@ -1,0 +1,32 @@
+{
+  "config_id": {"S": "inventory-routing"},
+  "active_inventory": {"S": "inventory-a"},
+  "standby_inventory": {"S": "inventory-b"},
+  "targets": {
+    "M": {
+      "inventory-a": {
+        "M": {
+          "circuit_breaker_state": {"S": "CLOSED"},
+          "failure_count": {"N": "0"},
+          "opened_at": {"NULL": true},
+          "cooldown_until": {"NULL": true}
+        }
+      },
+      "inventory-b": {
+        "M": {
+          "circuit_breaker_state": {"S": "CLOSED"},
+          "failure_count": {"N": "0"},
+          "opened_at": {"NULL": true},
+          "cooldown_until": {"NULL": true}
+        }
+      }
+    }
+  },
+  "active_incident_id": {"NULL": true},
+  "lock_expires_at": {"NULL": true},
+  "cooldown_until": {"NULL": true},
+  "version": {"N": "1"},
+  "updated_at": {"S": "2026-12-18T09:00:00Z"},
+  "updated_by": {"S": "bootstrap"},
+  "reason": {"S": "Initial routing configuration pointing to primary inventory-a"}
+}

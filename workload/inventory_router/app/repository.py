@@ -1,51 +1,17 @@
+"""DynamoDB access isolated from router business logic."""
 
+from typing import Any
 import boto3
 
-from botocore.exceptions import BotoCoreError, ClientError
 
-from app.config import Settings
-from app.models import RoutingConfig
-from app.exceptions import (
-    RoutingConfigNotFoundError,
-    RoutingConfigReadError
-)
+class RoutingConfigRepository:
+    def __init__(self, table_name: str, dynamodb_client: Any | None = None) -> None:
+        self.table_name = table_name
+        self.client = dynamodb_client or boto3.resource("dynamodb").Table(table_name)
 
-
-class RoutingRepository:
-
-    def __init__(self, dynamodb_resource=None, settings=None):
-        self.settings = settings or Settings.from_env()
-
-        self.dynamodb = dynamodb_resource or boto3.resource(
-            "dynamodb",
-            region_name=self.settings.aws_region
+    def get_routing_config(self) -> dict[str, Any] | None:
+        response = self.client.get_item(
+            Key={"config_id": "inventory-routing"},
+            ConsistentRead=True,
         )
-
-        self.table = self.dynamodb.Table(
-            self.settings.routing_table
-        )
-
-    def get_routing_config(self):
-
-        try:
-            response = self.table.get_item(
-                Key={"config_id": "inventory-routing"},
-                ConsistentRead=True
-            )
-
-            item = response.get("Item")
-
-            if not item:
-                raise RoutingConfigNotFoundError(
-                    "Inventory routing configuration was not found."
-                )
-
-            return RoutingConfig.from_dict(item)
-
-        except RoutingConfigNotFoundError:
-            raise
-
-        except (BotoCoreError, ClientError) as error:
-            raise RoutingConfigReadError(
-                "Unable to read inventory routing configuration."
-            ) from error
+        return response.get("Item")
