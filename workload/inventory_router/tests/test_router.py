@@ -110,16 +110,18 @@ def test_dynamodb_read_failure():
     assert exc.value.failure_category == "dynamodb_read_failure"
 
 
-@pytest.mark.parametrize("response,error_category", [
-    ({"FunctionError": "Unhandled", "Payload": io.BytesIO(b"{}")}, "lambda_function_error"),
-    ({}, "missing_downstream_payload"),
-    ({"Payload": io.BytesIO(b"not-json")}, "malformed_downstream_payload"),
-    ({"Payload": io.BytesIO(b'{"status_code":200}')}, "invalid_downstream_response"),
+@pytest.mark.parametrize("response,error_category,expected_status,expected_code", [
+    ({"FunctionError": "Unhandled", "Payload": io.BytesIO(b"{}")}, "lambda_function_error", 503, "SERVICE_UNAVAILABLE"),
+    ({}, "missing_downstream_payload", 500, "INTERNAL_SERVER_ERROR"),
+    ({"Payload": io.BytesIO(b"not-json")}, "malformed_downstream_payload", 500, "INTERNAL_SERVER_ERROR"),
+    ({"Payload": io.BytesIO(b'{"status_code":200}')}, "invalid_downstream_response", 500, "INTERNAL_SERVER_ERROR"),
 ])
-def test_lambda_response_failures(response, error_category):
+def test_lambda_response_failures(response, error_category, expected_status, expected_code):
     with pytest.raises(RouterError) as exc:
         InventoryRouter(ConfigRepository(config()), LambdaClient(response)).route({"operation": "reserve"})
     assert exc.value.failure_category == error_category
+    assert exc.value.status_code == expected_status
+    assert exc.value.code == expected_code
 
 
 def test_lambda_invocation_exception():

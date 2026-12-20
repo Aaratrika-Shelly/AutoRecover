@@ -1,5 +1,6 @@
 """Dynamic routing business logic."""
 
+import json
 from typing import Any
 import boto3
 
@@ -69,36 +70,36 @@ class InventoryRouter:
             response = self.lambda_client.invoke(
                 FunctionName=self.function_names[active],
                 InvocationType="RequestResponse",
-                Payload=__import__("json").dumps(request_payload).encode("utf-8"),
+                Payload=json.dumps(request_payload).encode("utf-8"),
             )
         except Exception:
             raise RouterError("SERVICE_UNAVAILABLE", "Inventory target invocation failed", 503,
                               {"active_inventory": active}, "lambda_invocation_failure")
 
         if response.get("FunctionError"):
-            raise RouterError("SERVICE_UNAVAILABLE", "Inventory target returned a function error", 502,
+            raise RouterError("SERVICE_UNAVAILABLE", "Inventory target returned a function error", 503,
                               {"active_inventory": active}, "lambda_function_error")
 
         raw_payload = response.get("Payload")
         if raw_payload is None:
-            raise RouterError("BAD_GATEWAY", "Inventory target returned no response payload", 502,
+            raise RouterError("INTERNAL_SERVER_ERROR", "Inventory target returned no response payload", 500,
                               {"active_inventory": active}, "missing_downstream_payload")
         try:
             payload = raw_payload.read()
             if isinstance(payload, bytes):
                 payload = payload.decode("utf-8")
-            downstream = __import__("json").loads(payload)
+            downstream = json.loads(payload)
         except Exception:
-            raise RouterError("BAD_GATEWAY", "Inventory target returned malformed response payload", 502,
+            raise RouterError("INTERNAL_SERVER_ERROR", "Inventory target returned malformed response payload", 500,
                               {"active_inventory": active}, "malformed_downstream_payload")
 
         if not isinstance(downstream, dict) or "status_code" not in downstream or "body" not in downstream:
-            raise RouterError("BAD_GATEWAY", "Inventory target returned an invalid response structure", 502,
+            raise RouterError("INTERNAL_SERVER_ERROR", "Inventory target returned an invalid response structure", 500,
                               {"active_inventory": active}, "invalid_downstream_response")
         status_code = downstream.get("status_code")
         body = downstream.get("body")
         if not isinstance(status_code, int) or not isinstance(body, dict):
-            raise RouterError("BAD_GATEWAY", "Inventory target returned an invalid response structure", 502,
+            raise RouterError("INTERNAL_SERVER_ERROR", "Inventory target returned an invalid response structure", 500,
                               {"active_inventory": active}, "invalid_downstream_response")
 
         return downstream
