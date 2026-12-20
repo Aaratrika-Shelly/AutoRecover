@@ -251,6 +251,7 @@ Resources:
         Variables:
           EVENT_DEDUP_TABLE: autorecover-event-dedup
           DEDUP_TTL_SECONDS: '900'
+          LEASE_SECONDS: '60'
           ALARM_PREFIX: autorecover-
       Policies:
         - DynamoDBCrudPolicy:
@@ -310,21 +311,43 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: autorecover-inventory-a-high-error-rate
-      AlarmDescription: Triggers when Inventory A custom EMF error count reaches 5 across 2 consecutive 10s periods.
-      Namespace: AutoRecover/Workload
-      MetricName: OperationErrorCount
-      Dimensions:
-        - Name: ServiceId
-          Value: inventory-a
-        - Name: Operation
-          Value: reserve
-      Statistic: Sum
-      Period: 10
+      AlarmDescription: Triggers when Inventory A error rate reaches 20% with at least 5 requests across 2 consecutive 10s periods.
       EvaluationPeriods: 2
       DatapointsToAlarm: 2
-      Threshold: 5
+      Threshold: 20
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: OperationErrorCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-a
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: requests
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: RequestCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-a
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "IF(requests >= 5, (errors / requests) * 100, 0)"
+          Label: Inventory A Error Rate (%)
+          ReturnData: true
 
   InventoryAThrottlingAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -370,21 +393,43 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: autorecover-inventory-b-high-error-rate
-      AlarmDescription: Triggers when warm-standby Inventory B experiences high error counts across 2 consecutive 10s periods.
-      Namespace: AutoRecover/Workload
-      MetricName: OperationErrorCount
-      Dimensions:
-        - Name: ServiceId
-          Value: inventory-b
-        - Name: Operation
-          Value: reserve
-      Statistic: Sum
-      Period: 10
+      AlarmDescription: Triggers when warm-standby Inventory B error rate reaches 20% with at least 5 requests across 2 consecutive 10s periods.
       EvaluationPeriods: 2
       DatapointsToAlarm: 2
-      Threshold: 5
+      Threshold: 20
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: OperationErrorCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-b
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: requests
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: RequestCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-b
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "IF(requests >= 5, (errors / requests) * 100, 0)"
+          Label: Inventory B Error Rate (%)
+          ReturnData: true
 
   AlarmStateChangeRule:
     Type: AWS::Events::Rule

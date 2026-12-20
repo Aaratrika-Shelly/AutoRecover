@@ -1,7 +1,8 @@
-"""Integration tests for DynamoDB deduplication, handler ingestion, and SAM monitoring."""
+"""Integration tests for DynamoDB lease deduplication, handler ingestion, and SAM monitoring."""
 
 from pathlib import Path
 import time
+import pytest
 import yaml
 
 from app.config import WorkerSettings
@@ -15,12 +16,13 @@ def _alarm_event(
     alarm_name: str = "autorecover-inventory-a-high-latency",
     state: str = "ALARM",
     previous: str = "OK",
+    event_time: str = "2026-12-20T01:35:05Z",
 ) -> dict:
     return {
         "id": event_id,
         "source": "aws.cloudwatch",
         "detail-type": "CloudWatch Alarm State Change",
-        "time": "2026-12-20T01:35:05Z",
+        "time": event_time,
         "detail": {
             "alarmName": alarm_name,
             "state": {"value": state, "reason": "Threshold Crossed"},
@@ -29,33 +31,51 @@ def _alarm_event(
     }
 
 
-def test_handler_processes_once_and_ignores_duplicate_deliveries(
+def test_handler_deduplicates_redelivery_and_preserves_distinct_transitions(
     dedup_dynamodb_client, lambda_context
 ) -> None:
     received = []
     dedup = DynamoDBEventDeduplicator(
         table_name="autorecover-event-dedup",
         ttl_seconds=900,
+        lease_seconds=60,
         dynamodb_client=dedup_dynamodb_client,
     )
     settings = WorkerSettings()
 
     first = lambda_handler(
-        _alarm_event(event_id="evt-1"),
+        _alarm_event(event_id="evt-1", event_time="2026-12-20T01:35:05Z"),
         lambda_context,
         settings=settings,
         deduplicator=dedup,
         processor=received.append,
     )
-    duplicate = lambda_handler(
-        _alarm_event(event_id="evt-2"),
+    redelivery = lambda_handler(
+        _alarm_event(event_id="evt-1", event_time="2026-12-20T01:35:05Z"),
         lambda_context,
         settings=settings,
         deduplicator=dedup,
         processor=received.append,
     )
     recovered_ok = lambda_handler(
-        _alarm_event(event_id="evt-3", state="OK", previous="ALARM"),
+        _alarm_event(
+            event_id="evt-2",
+            state="OK",
+            previous="ALARM",
+            event_time="2026-12-20T01:35:25Z",
+        ),
+        lambda_context,
+        settings=settings,
+        deduplicator=dedup,
+        processor=received.append,
+    )
+    retriggered_alarm = lambda_handler(
+        _alarm_event(
+            event_id="evt-3",
+            state="ALARM",
+            previous="OK",
+            event_time="2026-12-20T01:35:45Z",
+        ),
         lambda_context,
         settings=settings,
         deduplicator=dedup,
@@ -63,12 +83,99 @@ def test_handler_processes_once_and_ignores_duplicate_deliveries(
     )
 
     assert first["status"] == "PROCESSED"
-    assert duplicate["status"] == "DUPLICATE_IGNORED"
+    assert redelivery["status"] == "DUPLICATE_IGNORED"
     assert recovered_ok["status"] == "PROCESSED"
+    assert retriggered_alarm["status"] == "PROCESSED"
+    assert len(received) == 3
+    assert [e.details["alarm_state"] for e in received] == ["ALARM", "OK", "ALARM"]
+
+
+def test_failed_processing_marks_failed_and_allows_retry_while_active_lease_blocks_concurrent(
+    dedup_dynamodb_client, lambda_context
+) -> None:
+    now = [1_700_000_000.0]
+    dedup = DynamoDBEventDeduplicator(
+        table_name="autorecover-event-dedup",
+        ttl_seconds=900,
+        lease_seconds=60,
+        dynamodb_client=dedup_dynamodb_client,
+        time_fn=lambda: now[0],
+    )
+    settings = WorkerSettings()
+    event = _alarm_event(event_id="evt-retry-1")
+
+    def failing_processor(_):
+        raise RuntimeError("Transient DynamoDB error")
+
+    with pytest.raises(RuntimeError, match="Transient DynamoDB error"):
+        lambda_handler(
+            event,
+            lambda_context,
+            settings=settings,
+            deduplicator=dedup,
+            processor=failing_processor,
+        )
+
+    item = dedup_dynamodb_client.get_item(
+        TableName="autorecover-event-dedup",
+        Key={"dedup_key": {"S": "inventory-a:HIGH_LATENCY:ALARM:evt-retry-1"}},
+    )["Item"]
+    assert item["processing_state"]["S"] == "FAILED"
+
+    # Retry succeeds and marks COMPLETED; subsequent redelivery is ignored.
+    received = []
+    retry_outcome = lambda_handler(
+        event,
+        lambda_context,
+        settings=settings,
+        deduplicator=dedup,
+        processor=received.append,
+    )
+    assert retry_outcome["status"] == "PROCESSED"
+    assert len(received) == 1
+
+    duplicate_after_success = lambda_handler(
+        event,
+        lambda_context,
+        settings=settings,
+        deduplicator=dedup,
+        processor=received.append,
+    )
+    assert duplicate_after_success["status"] == "DUPLICATE_IGNORED"
+    assert len(received) == 1
+
+    # Simulate an active IN_PROGRESS lease from another concurrent worker.
+    inflight_event = _alarm_event(event_id="evt-inflight")
+    dedup_dynamodb_client.put_item(
+        TableName="autorecover-event-dedup",
+        Item={
+            "dedup_key": {"S": "inventory-a:HIGH_LATENCY:ALARM:evt-inflight"},
+            "processing_state": {"S": "IN_PROGRESS"},
+            "lease_owner": {"S": "other-worker"},
+            "lease_expires_at": {"N": str(int(now[0]) + 60)},
+            "ttl": {"N": str(int(now[0]) + 900)},
+        },
+    )
+    concurrent_dup = lambda_handler(
+        inflight_event,
+        lambda_context,
+        settings=settings,
+        deduplicator=dedup,
+        processor=received.append,
+    )
+    assert concurrent_dup["status"] == "DUPLICATE_IGNORED"
+
+    # Once the lease expires (crashed worker), retry can take over and succeed.
+    now[0] += 61
+    recovered = lambda_handler(
+        inflight_event,
+        lambda_context,
+        settings=settings,
+        deduplicator=dedup,
+        processor=received.append,
+    )
+    assert recovered["status"] == "PROCESSED"
     assert len(received) == 2
-    assert received[0].root_service == "inventory-a"
-    assert received[0].details["alarm_state"] == "ALARM"
-    assert received[1].details["alarm_state"] == "OK"
 
 
 def test_expired_dedup_record_allows_reprocessing(
@@ -77,7 +184,8 @@ def test_expired_dedup_record_allows_reprocessing(
     dedup_dynamodb_client.put_item(
         TableName="autorecover-event-dedup",
         Item={
-            "dedup_key": {"S": "inventory-a:HIGH_LATENCY:ALARM:2026-12-20T01:35"},
+            "dedup_key": {"S": "inventory-a:HIGH_LATENCY:ALARM:evt-100"},
+            "processing_state": {"S": "COMPLETED"},
             "ttl": {"N": str(int(time.time()) - 10)},
         },
     )
@@ -122,19 +230,24 @@ def test_sam_template_defines_monitoring_alarms_eventbridge_and_dlq() -> None:
     tpl = yaml.safe_load(template_path.read_text())
     resources = tpl["Resources"]
 
-    # High-res EMF alarms (10s) and AWS/Lambda alarms
+    # High-res EMF latency alarm (10s)
     latency_alarm = resources["InventoryAHighLatencyAlarm"]["Properties"]
     assert latency_alarm["Namespace"] == "AutoRecover/Workload"
     assert latency_alarm["Period"] == 10
     assert latency_alarm["ExtendedStatistic"] == "p95"
 
-    error_alarm = resources["InventoryAHighErrorRateAlarm"]["Properties"]
-    assert error_alarm["Namespace"] == "AutoRecover/Workload"
-    assert error_alarm["Period"] == 10
+    # Metric-math error-rate alarms with minimum-request safeguard
+    for alarm_id in ("InventoryAHighErrorRateAlarm", "InventoryBHighErrorRateAlarm"):
+        error_alarm = resources[alarm_id]["Properties"]
+        assert error_alarm["Threshold"] == 20
+        metrics_by_id = {m["Id"]: m for m in error_alarm["Metrics"]}
+        assert metrics_by_id["errors"]["MetricStat"]["Metric"]["MetricName"] == "OperationErrorCount"
+        assert metrics_by_id["requests"]["MetricStat"]["Metric"]["MetricName"] == "RequestCount"
+        assert "IF(requests >= 5" in metrics_by_id["error_rate"]["Expression"]
+        assert metrics_by_id["error_rate"]["ReturnData"] is True
 
     assert resources["InventoryAThrottlingAlarm"]["Properties"]["Namespace"] == "AWS/Lambda"
     assert resources["InventoryAErrorsAlarm"]["Properties"]["Namespace"] == "AWS/Lambda"
-    assert "InventoryBHighErrorRateAlarm" in resources
 
     # EventBridge -> RecoveryWorker + RetryPolicy + DLQ
     rule = resources["AlarmStateChangeRule"]["Properties"]
@@ -152,4 +265,5 @@ def test_sam_template_defines_monitoring_alarms_eventbridge_and_dlq() -> None:
     assert "MonitoringEventDLQPolicy" in resources
     assert "RecoveryWorkerEventBridgePermission" in resources
     assert resources["RecoveryWorkerFunction"]["Properties"]["Timeout"] == 30
+    assert resources["RecoveryWorkerFunction"]["Properties"]["Environment"]["Variables"]["LEASE_SECONDS"] == "60"
     assert "EventDeduplicationTable" in resources

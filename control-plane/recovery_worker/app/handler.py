@@ -105,11 +105,12 @@ def lambda_handler(
     active_dedup = deduplicator or DynamoDBEventDeduplicator(
         table_name=active_settings.event_dedup_table,
         ttl_seconds=active_settings.dedup_ttl_seconds,
+        lease_seconds=active_settings.lease_seconds,
     )
 
-    if not active_dedup.try_acquire(normalized):
+    if not active_dedup.try_acquire_lease(normalized, lease_owner=request_id):
         logger.info(
-            "Duplicate monitoring event ignored",
+            "Duplicate or in-flight monitoring event ignored",
             extra={
                 "structured_fields": {
                     "request_id": request_id,
@@ -124,11 +125,35 @@ def lambda_handler(
             event_id=normalized.event_id,
             deduplication_key=normalized.deduplication_key,
             normalized_event=normalized,
-            reason="Duplicate event within deduplication TTL window",
+            reason="Duplicate or actively leased event within deduplication window",
         ).model_dump()
 
     active_processor = processor or _default_ingestion_processor
-    active_processor(normalized)
+    try:
+        active_processor(normalized)
+    except Exception as exc:
+        logger.error(
+            "Downstream event processing failed; releasing deduplication lease for retry",
+            extra={
+                "structured_fields": {
+                    "request_id": request_id,
+                    "event_id": normalized.event_id,
+                    "deduplication_key": normalized.deduplication_key,
+                    "error": str(exc),
+                }
+            },
+        )
+        active_dedup.mark_failed(
+            normalized.deduplication_key,
+            lease_owner=request_id,
+            error_message=str(exc),
+        )
+        raise
+
+    active_dedup.mark_completed(
+        normalized.deduplication_key,
+        lease_owner=request_id,
+    )
 
     return IngestionOutcome(
         status="PROCESSED",

@@ -64,6 +64,7 @@ class WorkerSettings:
 
     event_dedup_table: str = "autorecover-event-dedup"
     dedup_ttl_seconds: int = 900
+    lease_seconds: int = 60
     alarm_prefix: str = "autorecover-"
     log_level: str = "INFO"
     alarm_mappings: dict[str, AlarmMappingRule] = field(
@@ -78,6 +79,7 @@ class WorkerSettings:
                 "EVENT_DEDUP_TABLE", "autorecover-event-dedup"
             ),
             dedup_ttl_seconds=int(os.environ.get("DEDUP_TTL_SECONDS", "900")),
+            lease_seconds=int(os.environ.get("LEASE_SECONDS", "60")),
             alarm_prefix=os.environ.get("ALARM_PREFIX", "autorecover-"),
             log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
             alarm_mappings=_load_alarm_mappings(os.environ.get("ALARM_MAPPING_JSON")),

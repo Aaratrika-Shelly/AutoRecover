@@ -42,11 +42,6 @@ def _infer_rule_from_alarm_name(
     return None
 
 
-def _minute_bucket(iso_timestamp: str) -> str:
-    # UTC ISO timestamps like 2026-12-18T09:00:00Z -> 2026-12-18T09:00
-    return iso_timestamp[:16] if len(iso_timestamp) >= 16 else iso_timestamp
-
-
 def normalize_eventbridge_alarm(
     raw_event: dict[str, Any],
     *,
@@ -81,16 +76,38 @@ def normalize_eventbridge_alarm(
     previous_state = (
         parsed.detail.previousState.value if parsed.detail.previousState else None
     )
-    severity = "LOW" if alarm_state == "OK" else rule.severity
+
+    # INSUFFICIENT_DATA is treated as a non-failure monitoring signal (never confirmed failure).
+    if alarm_state == "ALARM":
+        failure_type = rule.failure_type
+        severity = rule.severity
+        signal_classification = "CONFIRMED_ALARM"
+        requires_failover_evaluation = True
+    elif alarm_state == "OK":
+        failure_type = rule.failure_type
+        severity = "LOW"
+        signal_classification = "RECOVERY_SIGNAL"
+        requires_failover_evaluation = False
+    else:
+        failure_type = "UNKNOWN"
+        severity = "LOW"
+        signal_classification = "MONITORING_SIGNAL"
+        requires_failover_evaluation = False
+
+    # Use stable EventBridge event ID so redeliveries of the same event deduplicate
+    # while distinct transitions (e.g., ALARM -> OK -> ALARM within 1 minute) are preserved.
     dedup_key = (
-        f"{rule.root_service}:{rule.failure_type}:"
-        f"{alarm_state}:{_minute_bucket(parsed.time)}"
+        f"{rule.root_service}:{failure_type}:{alarm_state}:{parsed.id}"
     )
 
     details: dict[str, Any] = {
         "alarm_name": alarm_name,
         "alarm_state": alarm_state,
         "previous_state": previous_state,
+        "signal_classification": signal_classification,
+        "requires_failover_evaluation": requires_failover_evaluation,
+        "configured_failure_type": rule.failure_type,
+        "configured_severity": rule.severity,
         "reason": parsed.detail.state.reason,
     }
     if parsed.detail.configuration:
@@ -102,7 +119,7 @@ def normalize_eventbridge_alarm(
         source=parsed.source,
         occurred_at=parsed.time,
         root_service=rule.root_service,
-        failure_type=rule.failure_type,  # type: ignore[arg-type]
+        failure_type=failure_type,  # type: ignore[arg-type]
         severity=severity,  # type: ignore[arg-type]
         deduplication_key=dedup_key,
         details=details,
