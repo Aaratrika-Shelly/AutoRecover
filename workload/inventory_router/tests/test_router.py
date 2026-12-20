@@ -29,7 +29,7 @@ class LambdaClient:
         self.calls.append(kwargs)
         if self.error:
             raise self.error
-        return self.response
+        return self.response() if callable(self.response) else self.response
 
 
 def config(active="inventory-a", breaker="CLOSED", include_target=True):
@@ -64,7 +64,7 @@ def test_routes_a_and_preserves_payload():
 
 def test_routes_b_and_reads_config_every_request():
     repo = ConfigRepository(config("inventory-a"))
-    client = LambdaClient(downstream())
+    client = LambdaClient(downstream)
     router = InventoryRouter(repo, client)
     router.route({"operation": "health_check"})
     repo.config = config("inventory-b")
@@ -143,3 +143,59 @@ def test_handler_error_envelope(lambda_context):
     assert result["status_code"] == 503
     assert result["body"]["error"]["code"] == "SERVICE_UNAVAILABLE"
     assert result["body"]["error"]["request_id"] == "req-router-test"
+
+
+def test_half_open_breaker_currently_forwards_to_active_target():
+    repo = ConfigRepository(config("inventory-a", "HALF_OPEN"))
+    client = LambdaClient(downstream())
+
+    result = InventoryRouter(repo, client).route({"operation": "reserve"})
+
+    assert result["status_code"] == 200
+    assert client.calls[0]["FunctionName"] == "autorecover-inventory-a"
+
+
+def test_initial_routing_config_seed_provisions_table_and_routes(monkeypatch):
+    from pathlib import Path
+    import boto3
+    from moto import mock_aws
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+    seed_path = Path(__file__).resolve().parents[1] / "initial_routing_config.json"
+    seed_item = json.loads(seed_path.read_text(encoding="utf-8"))
+
+    with mock_aws():
+        ddb_client = boto3.client("dynamodb", region_name="us-east-1")
+        ddb_client.create_table(
+            TableName="autorecover-routing-config",
+            AttributeDefinitions=[{"AttributeName": "config_id", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "config_id", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb_client.put_item(
+            TableName="autorecover-routing-config",
+            Item=seed_item,
+            ConditionExpression="attribute_not_exists(config_id)",
+        )
+
+        # Verify v1.1 schema fields match docs/schemas.md Section 3
+        table = boto3.resource("dynamodb", region_name="us-east-1").Table("autorecover-routing-config")
+        repo = RoutingConfigRepository("autorecover-routing-config", dynamodb_client=table)
+        loaded = repo.get_routing_config()
+        assert loaded is not None
+        assert loaded["config_id"] == "inventory-routing"
+        assert loaded["active_inventory"] == "inventory-a"
+        assert loaded["standby_inventory"] == "inventory-b"
+        assert loaded["version"] == 1
+        assert loaded["targets"]["inventory-a"]["circuit_breaker_state"] == "CLOSED"
+        assert loaded["targets"]["inventory-b"]["circuit_breaker_state"] == "CLOSED"
+
+        client = LambdaClient(downstream())
+        result = InventoryRouter(repo, client).route({"operation": "health_check"})
+        assert result["status_code"] == 200
+        assert client.calls[0]["FunctionName"] == "autorecover-inventory-a"
