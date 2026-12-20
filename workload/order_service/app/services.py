@@ -251,17 +251,20 @@ class OrderService:
                 )
 
             except Exception as rollback_error:
+                # Keep the idempotency record IN_PROGRESS.
+                # A retry must not reserve inventory again while
+                # the original reservation may still be active.
                 raise CompensationError(
                     f"Order persistence failed: {persistence_error}. "
                     f"Inventory rollback also failed: {rollback_error}. "
                     f"Reservation ID: {reservation.reservation_id}"
                 ) from rollback_error
 
-            finally:
-                self.order_repository.mark_idempotency_failed(
-                    request.customer_id,
-                    request.idempotency_key
-                )
+            # Only mark FAILED after rollback succeeds.
+            self.order_repository.mark_idempotency_failed(
+                request.customer_id,
+                request.idempotency_key
+            )
 
             raise OrderPersistenceError(
                 "Order could not be saved. Inventory reservation "
