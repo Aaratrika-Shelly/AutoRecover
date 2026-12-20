@@ -1,0 +1,32 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "autorecover-dev"
+region = "ap-south-1"
+
+[default.build.parameters]
+template_file = "template.yaml"
+cached = true
+parallel = true
+
+[default.validate.parameters]
+template_file = "template.yaml"
+lint = true
+
+[default.deploy.parameters]
+confirm_changeset = true
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
+fail_on_empty_changeset = false
+parameter_overrides = "Environment=\"dev\" LogLevel=\"INFO\" VerificationSku=\"SKU-123\" RecoveryCooldownSeconds=60 RecoveryMaxRetries=2"
+
+[prod.global.parameters]
+stack_name = "autorecover-prod"
+region = "ap-south-1"
+
+[prod.deploy.parameters]
+confirm_changeset = true
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
+fail_on_empty_changeset = false
+parameter_overrides = "Environment=\"prod\" LogLevel=\"INFO\" VerificationSku=\"SKU-123\" RecoveryCooldownSeconds=60 RecoveryMaxRetries=2"

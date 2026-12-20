@@ -2,11 +2,19 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
 Description: >
-  AutoRecover Workload Services (Inventory A/B, Dynamic Inventory Router, Order Service),
-  Shared DynamoDB Tables, CloudWatch High-Resolution Alarms, EventBridge Routing,
-  and Recovery Worker Ingestion.
+  AutoRecover Full-Stack Serverless Infrastructure (Workload Services, Shared DynamoDB
+  Tables, SQS Queues, CloudWatch High-Resolution Alarms, EventBridge Routing,
+  Recovery Worker, Control-Plane API, and CloudFormation Outputs).
 
 Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Target deployment environment identifier.
   LogLevel:
     Type: String
     Default: INFO
@@ -15,6 +23,20 @@ Parameters:
       - INFO
       - WARNING
       - ERROR
+  VerificationSku:
+    Type: String
+    Default: SKU-123
+    Description: Product SKU used by Recovery Worker post-recovery checkout verification.
+  RecoveryCooldownSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    Description: Default cooldown window in seconds between recovery actions on a target.
+  RecoveryMaxRetries:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    Description: Maximum automated recovery attempts permitted per incident.
   DashboardApiKey:
     Type: String
     Default: ''
@@ -49,6 +71,8 @@ Globals:
       Variables:
         LOG_LEVEL:
           Ref: LogLevel
+        DEPLOYMENT_ENV:
+          Ref: Environment
 
 Resources:
   InventoryTable:
@@ -140,9 +164,6 @@ Resources:
 
   InventoryServiceAFunction:
     Type: AWS::Serverless::Function
-    DependsOn:
-      - InventoryTable
-      - ReservationsTable
     Properties:
       FunctionName: autorecover-inventory-a
       Description: Primary Inventory Service A.
@@ -153,19 +174,20 @@ Resources:
         Variables:
           SERVICE_ID: inventory-a
           SERVICE_ROLE: primary
-          INVENTORY_TABLE: autorecover-inventory
-          RESERVATIONS_TABLE: autorecover-reservations
+          INVENTORY_TABLE:
+            Ref: InventoryTable
+          RESERVATIONS_TABLE:
+            Ref: ReservationsTable
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: autorecover-inventory
+            TableName:
+              Ref: InventoryTable
         - DynamoDBCrudPolicy:
-            TableName: autorecover-reservations
+            TableName:
+              Ref: ReservationsTable
 
   InventoryServiceBFunction:
     Type: AWS::Serverless::Function
-    DependsOn:
-      - InventoryTable
-      - ReservationsTable
     Properties:
       FunctionName: autorecover-inventory-b
       Description: Warm-standby Inventory Service B.
@@ -175,13 +197,17 @@ Resources:
         Variables:
           SERVICE_ID: inventory-b
           SERVICE_ROLE: standby
-          INVENTORY_TABLE: autorecover-inventory
-          RESERVATIONS_TABLE: autorecover-reservations
+          INVENTORY_TABLE:
+            Ref: InventoryTable
+          RESERVATIONS_TABLE:
+            Ref: ReservationsTable
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: autorecover-inventory
+            TableName:
+              Ref: InventoryTable
         - DynamoDBCrudPolicy:
-            TableName: autorecover-reservations
+            TableName:
+              Ref: ReservationsTable
 
   InventoryRouterFunction:
     Type: AWS::Serverless::Function
@@ -296,13 +322,16 @@ Resources:
             Ref: InventoryServiceBFunction
           WORKLOAD_CHECKOUT_URL:
             Fn::Sub: "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/api/v1/checkout"
-          VERIFICATION_SKU: SKU-123
+          VERIFICATION_SKU:
+            Ref: VerificationSku
           VERIFICATION_TIMEOUT_SECONDS: '5.0'
           VERIFICATION_MAX_ATTEMPTS: '2'
           HEALTH_CHECK_TIMEOUT_SECONDS: '5.0'
           RECOVERY_LOCK_SECONDS: '60'
-          DEFAULT_COOLDOWN_SECONDS: '60'
-          DEFAULT_MAX_RETRIES: '2'
+          DEFAULT_COOLDOWN_SECONDS:
+            Ref: RecoveryCooldownSeconds
+          DEFAULT_MAX_RETRIES:
+            Ref: RecoveryMaxRetries
       Policies:
         - Statement:
             - Sid: EventDedupLeaseState
@@ -765,6 +794,10 @@ Resources:
             Ref: InventoryServiceAFunction
           INVENTORY_B_FUNCTION:
             Ref: InventoryServiceBFunction
+          DEFAULT_COOLDOWN_SECONDS:
+            Ref: RecoveryCooldownSeconds
+          DEFAULT_MAX_RETRIES:
+            Ref: RecoveryMaxRetries
           DASHBOARD_API_KEY:
             Ref: DashboardApiKey
           OPERATOR_API_KEY:
@@ -1049,6 +1082,11 @@ Resources:
               - ReportBatchItemFailures
 
 Outputs:
+  DeploymentEnvironment:
+    Description: Active SAM deployment environment
+    Value:
+      Ref: Environment
+
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
     Value:
@@ -1116,6 +1154,11 @@ Outputs:
     Description: API Gateway endpoint for the Order Service
     Value:
       Fn::Sub: "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+
+  WorkloadCheckoutUrl:
+    Description: Public Workload checkout POST endpoint for simulator and verification
+    Value:
+      Fn::Sub: "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/api/v1/checkout"
 
   RecoveryWorkerArn:
     Description: ARN of control-plane Recovery Worker Lambda
