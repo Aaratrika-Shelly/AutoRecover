@@ -837,7 +837,7 @@ Resources:
             Ref: PaymentIdempotencyTable
           INVENTORY_FUNCTION_ARN:
             Fn::GetAtt:
-              - InventoryServiceAFunction
+              - InventoryRouterFunction
               - Arn
           IDEMPOTENCY_EXPIRES_AFTER_SECONDS: '86400'
           SIMULATED_OUTCOME:
@@ -872,7 +872,7 @@ Resources:
                 - lambda:InvokeFunction
               Resource:
                 Fn::GetAtt:
-                  - InventoryServiceAFunction
+                  - InventoryRouterFunction
                   - Arn
       Events:
         PaymentQueueEvent:

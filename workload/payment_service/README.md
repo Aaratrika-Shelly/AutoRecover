@@ -72,7 +72,7 @@ Authoritative order states follow `docs/schemas.md` Section 9.3:
 > **Contract Notes:**
 > - `docs/api-contracts.md` Section 6 omits `operation: "confirm"`, although `docs/architecture.md`, `docs/schemas.md`, and `workload/inventory_service` implement it. Payment Service uses the existing `ConfirmReservationRequest` / `ReleaseReservationRequest` contract.
 > - `payment_outcome` is an optional additive attribute on `autorecover-orders` (allowed by `docs/schemas.md` Section 1) used solely to preserve the payment result across `COMPENSATION_PENDING` retries.
-> - In `infrastructure/template.yaml`, `INVENTORY_FUNCTION_ARN` currently references `InventoryServiceAFunction` because `InventoryRouter` is not yet merged on `main`. Once `InventoryRouter` is deployed, point `INVENTORY_FUNCTION_ARN` (and the corresponding `lambda:InvokeFunction` IAM statement) to the router ARN so confirms and releases benefit from active failover.
+> - In `infrastructure/template.yaml`, `INVENTORY_FUNCTION_ARN` and the `InvokeInventoryService` IAM statement reference `InventoryRouterFunction` so `confirm` and `release` calls follow active failover routing.
 
 ## Idempotency
 
