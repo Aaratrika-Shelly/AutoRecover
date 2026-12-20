@@ -159,14 +159,125 @@ export function handleMockControlPlaneRequest(
   }
 
   if (method === "GET" && cleanPath === "/api/v1/incidents") {
-    const res: IncidentListResponse = { incidents: [], next_token: null };
+    const res: IncidentListResponse = {
+      incidents: [
+        {
+          incident_id: "inc-mock-001",
+          root_service: "inventory-a",
+          failure_type: "HIGH_LATENCY",
+          severity: "HIGH",
+          status: "RECOVERED",
+          blast_radius: ["inventory-router", "order-service"],
+          recovery_action_id: "act-mock-001",
+          retry_count: 1,
+          summary: "Inventory A p95 latency exceeded threshold during flash sale",
+          detected_at: "2026-12-20T09:10:30Z",
+          updated_at: "2026-12-20T09:10:42Z",
+          resolved_at: "2026-12-20T09:10:42Z",
+        },
+      ],
+      next_token: null,
+    };
     return jsonResponse(res);
   }
 
   if (method === "GET" && cleanPath.startsWith("/api/v1/incidents/") && cleanPath.endsWith("/actions")) {
     const incidentId = cleanPath.split("/")[4] ?? "unknown";
-    const res: IncidentActionsResponse = { incident_id: incidentId, actions: [], next_token: null };
+    const res: IncidentActionsResponse = {
+      incident_id: incidentId,
+      actions:
+        incidentId === "inc-mock-001"
+          ? [
+              {
+                action_id: "act-mock-001",
+                incident_id: "inc-mock-001",
+                policy_id: "pol-inventory-failover",
+                action_type: "INVENTORY_FAILOVER",
+                target_service: "inventory-b",
+                status: "SUCCEEDED",
+                attempt_number: 1,
+                idempotency_key: "inc-mock-001:INVENTORY_FAILOVER:attempt-1",
+                requested_at: "2026-12-20T09:10:34Z",
+                started_at: "2026-12-20T09:10:34Z",
+                completed_at: "2026-12-20T09:10:38Z",
+                message: "Opened inventory-a breaker and failed over to healthy inventory-b",
+                suppression_reason: null,
+              },
+            ]
+          : [],
+      next_token: null,
+    };
     return jsonResponse(res);
+  }
+
+  if (method === "GET" && cleanPath === "/api/v1/incidents/inc-mock-001") {
+    const detail: IncidentDetailResponse = {
+      incident: {
+        incident_id: "inc-mock-001",
+        root_service: "inventory-a",
+        failure_type: "HIGH_LATENCY",
+        severity: "HIGH",
+        status: "RECOVERED",
+        blast_radius: ["inventory-router", "order-service"],
+        recovery_action_id: "act-mock-001",
+        retry_count: 1,
+        summary: "Inventory A p95 latency exceeded threshold during flash sale",
+        detected_at: "2026-12-20T09:10:30Z",
+        updated_at: "2026-12-20T09:10:42Z",
+        resolved_at: "2026-12-20T09:10:42Z",
+      },
+      audit_logs: [
+        {
+          audit_id: "audit-1",
+          incident_id: "inc-mock-001",
+          actor: "recovery-worker",
+          operation: "INCIDENT_DETECTED",
+          occurred_at: "2026-12-20T09:10:30Z",
+          outcome: "SUCCEEDED",
+          details: {},
+        },
+        {
+          audit_id: "audit-2",
+          incident_id: "inc-mock-001",
+          actor: "recovery-worker",
+          operation: "BLAST_RADIUS_ANALYZED",
+          occurred_at: "2026-12-20T09:10:32Z",
+          outcome: "SUCCEEDED",
+          details: { affected_services: ["inventory-router", "order-service"] },
+        },
+        {
+          audit_id: "audit-3",
+          incident_id: "inc-mock-001",
+          action_id: "act-mock-001",
+          actor: "recovery-worker",
+          operation: "RECOVERY_POLICY_EVALUATED",
+          occurred_at: "2026-12-20T09:10:34Z",
+          outcome: "EXECUTABLE",
+          details: { action_type: "INVENTORY_FAILOVER", target_service: "inventory-b" },
+        },
+        {
+          audit_id: "audit-4",
+          incident_id: "inc-mock-001",
+          action_id: "act-mock-001",
+          actor: "recovery-worker",
+          operation: "UPDATE_INVENTORY_ROUTING",
+          occurred_at: "2026-12-20T09:10:38Z",
+          outcome: "SUCCEEDED",
+          details: { new_active_inventory: "inventory-b" },
+        },
+        {
+          audit_id: "audit-5",
+          incident_id: "inc-mock-001",
+          action_id: "act-mock-001",
+          actor: "recovery-worker",
+          operation: "POST_RECOVERY_VERIFICATION",
+          occurred_at: "2026-12-20T09:10:42Z",
+          outcome: "SUCCEEDED",
+          details: { order_id: "order-verify-mock", duration_ms: 148 },
+        },
+      ],
+    };
+    return jsonResponse(detail);
   }
 
   if (method === "GET" && cleanPath.startsWith("/api/v1/incidents/")) {
