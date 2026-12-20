@@ -409,3 +409,123 @@ Captures measured metrics plus the exact traffic profile and fault scenario so *
 ```
 
 - **`mode` values:** `BASELINE` | `AUTORECOVER`
+
+---
+
+## 11. Proposed Simulator Fault-Injection Schemas
+
+**Status: Proposed contract — pending Control Plane and Workload API implementation.**
+
+These schemas define the request and response payloads exchanged between the Flash Sale Simulator and the proposed Simulator Admin API:
+
+`POST /api/v1/simulation/faults`
+
+The endpoint is not currently implemented or deployed. These schemas define the intended integration contract and do not imply an existing persistence mechanism.
+
+### 11.1 Fault Injection Activation Request
+
+The simulator sends this payload to activate a fault against a workload service.
+
+Example (`LATENCY`):
+
+```json
+{
+  "run_id": "sim-run-12345",
+  "target_service": "inventory-a",
+  "fault_type": "LATENCY",
+  "enabled": true,
+  "delay_ms": 3000,
+  "duration_seconds": 60
+}
+```
+
+| Field | Type | Required | Constraints / Description |
+|---|---|---|---|
+| `run_id` | string | Yes | Identifies the simulation run. |
+| `target_service` | string | Yes | `inventory-a` or `inventory-b`. |
+| `fault_type` | string | Yes | `LATENCY`, `UNAVAILABLE`, or `ERROR_RATE`. |
+| `enabled` | boolean | Yes | Must be `true` for activation. |
+| `delay_ms` | integer | Conditional | Required for `LATENCY`; must be positive. |
+| `error_rate` | number | Conditional | Required for `ERROR_RATE`; must be greater than `0` and at most `1`. |
+| `duration_seconds` | integer | Yes | Positive duration for the requested fault. |
+
+Fault-specific field requirements:
+
+- `LATENCY`: requires `delay_ms`.
+- `UNAVAILABLE`: requires no additional fault-specific field.
+- `ERROR_RATE`: requires `error_rate`.
+- Fault-specific fields not applicable to the selected fault type should be omitted.
+
+### 11.2 Fault Injection Activation Response
+
+Successful activation returns the configuration version required for conditional cleanup.
+
+```json
+{
+  "version": 3
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `version` | integer | Yes | Version assigned to the activated fault configuration. Used by the simulator during deactivation. |
+
+Expected HTTP status: `200 OK`.
+
+### 11.3 Fault Injection Deactivation Request
+
+After traffic generation, the simulator sends a deactivation request using the version returned by activation.
+
+```json
+{
+  "run_id": "sim-run-12345",
+  "target_service": "inventory-a",
+  "enabled": false,
+  "version": 3
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `run_id` | string | Yes | Simulation run whose fault configuration is being deactivated. |
+| `target_service` | string | Yes | `inventory-a` or `inventory-b`. |
+| `enabled` | boolean | Yes | Must be `false` for deactivation. |
+| `version` | integer | Yes | Expected configuration version returned during activation. |
+
+The backend must validate both `run_id` and `version` before applying the update. A stale version or mismatched run must not deactivate a newer simulation's fault configuration.
+
+### 11.4 Fault Injection Deactivation Response
+
+```json
+{
+  "version": 4
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `version` | integer | Yes | Updated configuration version after successful deactivation. |
+
+Expected HTTP status: `200 OK`.
+
+### 11.5 Fault Injection Error Responses
+
+Fault-injection API errors use the unified HTTP error envelope defined in `docs/api-contracts.md`, Section 3.
+
+| HTTP Status | Error Code | Meaning |
+|---|---|---|
+| `400` | `BAD_REQUEST` | Invalid fault configuration. |
+| `401` | `UNAUTHORIZED` | Missing or invalid administrative API key. |
+| `403` | `FORBIDDEN` | Caller is not authorized. |
+| `409` | `STATE_CONFLICT` | Configuration version conflict or stale simulation run. |
+| `422` | `VALIDATION_ERROR` | Request fails schema validation. |
+| `500` | `INTERNAL_SERVER_ERROR` | Unexpected server-side failure. |
+
+**Integration Notes:**
+
+- Activation and deactivation must be scoped to `run_id`.
+- Configuration updates must support version-aware conditional updates.
+- The backend is responsible for enforcing fault duration and defining safe cleanup behaviour if the simulator terminates unexpectedly.
+- Persistence and workload-side fault application remain implementation responsibilities of the Control Plane and Workload API owners.
+
+**Integration Status:** Proposed; pending implementation, deployment, and cross-service integration.
