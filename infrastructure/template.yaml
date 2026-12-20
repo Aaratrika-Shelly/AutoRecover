@@ -2,8 +2,9 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
 Description: >
-  AutoRecover workload services including Inventory A/B,
-  Dynamic Inventory Router, and production Order Service.
+  AutoRecover Workload Services (Inventory A/B, Dynamic Inventory Router, Order Service),
+  Shared DynamoDB Tables, CloudWatch High-Resolution Alarms, EventBridge Routing,
+  and Recovery Worker Ingestion.
 
 Parameters:
   LogLevel:
@@ -24,8 +25,6 @@ Globals:
       - x86_64
     Environment:
       Variables:
-        INVENTORY_TABLE: autorecover-inventory
-        RESERVATIONS_TABLE: autorecover-reservations
         LOG_LEVEL:
           Ref: LogLevel
 
@@ -90,6 +89,33 @@ Resources:
         AttributeName: ttl
         Enabled: true
 
+  RoutingConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-routing-config
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: config_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: config_id
+          KeyType: HASH
+
+  EventDeduplicationTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-event-dedup
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: dedup_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: dedup_key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
   InventoryServiceAFunction:
     Type: AWS::Serverless::Function
     DependsOn:
@@ -105,6 +131,8 @@ Resources:
         Variables:
           SERVICE_ID: inventory-a
           SERVICE_ROLE: primary
+          INVENTORY_TABLE: autorecover-inventory
+          RESERVATIONS_TABLE: autorecover-reservations
       Policies:
         - DynamoDBCrudPolicy:
             TableName: autorecover-inventory
@@ -125,23 +153,13 @@ Resources:
         Variables:
           SERVICE_ID: inventory-b
           SERVICE_ROLE: standby
+          INVENTORY_TABLE: autorecover-inventory
+          RESERVATIONS_TABLE: autorecover-reservations
       Policies:
         - DynamoDBCrudPolicy:
             TableName: autorecover-inventory
         - DynamoDBCrudPolicy:
             TableName: autorecover-reservations
-
-  RoutingConfigTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      TableName: autorecover-routing-config
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - AttributeName: config_id
-          AttributeType: S
-      KeySchema:
-        - AttributeName: config_id
-          KeyType: HASH
 
   InventoryRouterFunction:
     Type: AWS::Serverless::Function
@@ -176,10 +194,6 @@ Resources:
 
   OrderServiceFunction:
     Type: AWS::Serverless::Function
-    DependsOn:
-      - OrdersTable
-      - IdempotencyTable
-      - InventoryRouterFunction
     Properties:
       FunctionName: autorecover-order-service
       Description: Production checkout and order management service.
@@ -190,19 +204,27 @@ Resources:
       Environment:
         Variables:
           APP_ENV: production
-          ORDERS_TABLE: !Ref OrdersTable
-          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
-          INVENTORY_ROUTER_FUNCTION: !Ref InventoryRouterFunction
+          ORDERS_TABLE:
+            Ref: OrdersTable
+          IDEMPOTENCY_TABLE:
+            Ref: IdempotencyTable
+          INVENTORY_ROUTER_FUNCTION:
+            Ref: InventoryRouterFunction
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: !Ref OrdersTable
+            TableName:
+              Ref: OrdersTable
         - DynamoDBCrudPolicy:
-            TableName: !Ref IdempotencyTable
+            TableName:
+              Ref: IdempotencyTable
         - Statement:
             - Effect: Allow
               Action:
                 - lambda:InvokeFunction
-              Resource: !GetAtt InventoryRouterFunction.Arn
+              Resource:
+                Fn::GetAtt:
+                  - InventoryRouterFunction
+                  - Arn
       Events:
         CheckoutApi:
           Type: Api
@@ -215,47 +237,323 @@ Resources:
             Path: /
             Method: ANY
 
+  RecoveryWorkerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - EventDeduplicationTable
+    Properties:
+      FunctionName: autorecover-recovery-worker
+      Description: Control-plane Recovery Worker ingesting and normalizing EventBridge alarm events.
+      CodeUri: ../control-plane/recovery_worker/
+      Handler: app.handler.lambda_handler
+      Timeout: 30
+      Environment:
+        Variables:
+          EVENT_DEDUP_TABLE: autorecover-event-dedup
+          DEDUP_TTL_SECONDS: '900'
+          LEASE_SECONDS: '60'
+          ALARM_PREFIX: autorecover-
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: autorecover-event-dedup
+
+  MonitoringEventDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: autorecover-monitoring-event-dlq
+      MessageRetentionPeriod: 1209600
+
+  MonitoringEventDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - Ref: MonitoringEventDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSendToDLQ
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource:
+              Fn::GetAtt:
+                - MonitoringEventDLQ
+                - Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  Fn::GetAtt:
+                    - AlarmStateChangeRule
+                    - Arn
+
+  InventoryAHighLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: autorecover-inventory-a-high-latency
+      AlarmDescription: Triggers when Inventory A p95 reserve latency exceeds 1500ms across 2 consecutive 10s periods.
+      Namespace: AutoRecover/Workload
+      MetricName: OperationLatencyMs
+      Dimensions:
+        - Name: ServiceId
+          Value: inventory-a
+        - Name: Operation
+          Value: reserve
+      ExtendedStatistic: p95
+      Period: 10
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1500
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  InventoryAHighErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: autorecover-inventory-a-high-error-rate
+      AlarmDescription: Triggers when Inventory A error rate reaches 20% with at least 5 requests across 2 consecutive 10s periods.
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 20
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: OperationErrorCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-a
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: requests
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: RequestCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-a
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "IF(requests >= 5, (errors / requests) * 100, 0)"
+          Label: Inventory A Error Rate (%)
+          ReturnData: true
+
+  InventoryAThrottlingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn:
+      - InventoryServiceAFunction
+    Properties:
+      AlarmName: autorecover-inventory-a-throttling
+      AlarmDescription: Triggers when Inventory A Lambda throttles reach 3 in a 60s evaluation period.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: autorecover-inventory-a
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  InventoryAErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn:
+      - InventoryServiceAFunction
+    Properties:
+      AlarmName: autorecover-inventory-a-errors
+      AlarmDescription: Triggers when Inventory A Lambda invocation errors reach 3 in a 60s evaluation period.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: autorecover-inventory-a
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  InventoryBHighErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: autorecover-inventory-b-high-error-rate
+      AlarmDescription: Triggers when warm-standby Inventory B error rate reaches 20% with at least 5 requests across 2 consecutive 10s periods.
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 20
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: OperationErrorCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-b
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: requests
+          MetricStat:
+            Metric:
+              Namespace: AutoRecover/Workload
+              MetricName: RequestCount
+              Dimensions:
+                - Name: ServiceId
+                  Value: inventory-b
+                - Name: Operation
+                  Value: reserve
+            Period: 10
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "IF(requests >= 5, (errors / requests) * 100, 0)"
+          Label: Inventory B Error Rate (%)
+          ReturnData: true
+
+  AlarmStateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: autorecover-alarm-state-change
+      Description: Routes AutoRecover CloudWatch alarm state changes directly to Recovery Worker Lambda.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - prefix: autorecover-
+          state:
+            value:
+              - ALARM
+              - OK
+              - INSUFFICIENT_DATA
+      Targets:
+        - Id: RecoveryWorkerTarget
+          Arn:
+            Fn::GetAtt:
+              - RecoveryWorkerFunction
+              - Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+            MaximumEventAgeInSeconds: 300
+          DeadLetterConfig:
+            Arn:
+              Fn::GetAtt:
+                - MonitoringEventDLQ
+                - Arn
+
+  RecoveryWorkerEventBridgePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Ref: RecoveryWorkerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn:
+        Fn::GetAtt:
+          - AlarmStateChangeRule
+          - Arn
+
 Outputs:
   InventoryTableName:
     Description: Authoritative DynamoDB inventory table name
-    Value: !Ref InventoryTable
+    Value:
+      Ref: InventoryTable
 
   ReservationsTableName:
     Description: Authoritative DynamoDB reservations table name
-    Value: !Ref ReservationsTable
-
-  InventoryServiceAArn:
-    Description: ARN of primary Inventory Service A Lambda
-    Value: !GetAtt InventoryServiceAFunction.Arn
-
-  InventoryServiceBArn:
-    Description: ARN of warm-standby Inventory Service B Lambda
-    Value: !GetAtt InventoryServiceBFunction.Arn
-
-  RoutingConfigTableName:
-    Description: Shared inventory routing configuration table
-    Value: !Ref RoutingConfigTable
-
-  InventoryRouterFunctionName:
-    Description: Dynamic Inventory Router Lambda
-    Value: !Ref InventoryRouterFunction
-
-  InventoryRouterArn:
-    Description: ARN of internal Inventory Router Lambda
-    Value: !GetAtt InventoryRouterFunction.Arn
+    Value:
+      Ref: ReservationsTable
 
   OrdersTableName:
     Description: Order persistence DynamoDB table
-    Value: !Ref OrdersTable
+    Value:
+      Ref: OrdersTable
 
   IdempotencyTableName:
     Description: Idempotency DynamoDB table
-    Value: !Ref IdempotencyTable
+    Value:
+      Ref: IdempotencyTable
+
+  RoutingConfigTableName:
+    Description: Shared inventory routing configuration table
+    Value:
+      Ref: RoutingConfigTable
+
+  EventDeduplicationTableName:
+    Description: EventBridge deduplication DynamoDB table name
+    Value:
+      Ref: EventDeduplicationTable
+
+  InventoryServiceAArn:
+    Description: ARN of primary Inventory Service A Lambda
+    Value:
+      Fn::GetAtt:
+        - InventoryServiceAFunction
+        - Arn
+
+  InventoryServiceBArn:
+    Description: ARN of warm-standby Inventory Service B Lambda
+    Value:
+      Fn::GetAtt:
+        - InventoryServiceBFunction
+        - Arn
+
+  InventoryRouterFunctionName:
+    Description: Dynamic Inventory Router Lambda
+    Value:
+      Ref: InventoryRouterFunction
+
+  InventoryRouterArn:
+    Description: ARN of internal Inventory Router Lambda
+    Value:
+      Fn::GetAtt:
+        - InventoryRouterFunction
+        - Arn
 
   OrderServiceFunctionArn:
     Description: Production Order Service Lambda ARN
-    Value: !GetAtt OrderServiceFunction.Arn
+    Value:
+      Fn::GetAtt:
+        - OrderServiceFunction
+        - Arn
 
   OrderServiceApiUrl:
     Description: API Gateway endpoint for the Order Service
-    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+    Value:
+      Fn::Sub: "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+
+  RecoveryWorkerArn:
+    Description: ARN of control-plane Recovery Worker Lambda
+    Value:
+      Fn::GetAtt:
+        - RecoveryWorkerFunction
+        - Arn
+
+  MonitoringEventDLQUrl:
+    Description: URL of EventBridge monitoring dead-letter queue
+    Value:
+      Ref: MonitoringEventDLQ
