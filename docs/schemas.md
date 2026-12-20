@@ -30,7 +30,8 @@ AutoRecover uses separate per-entity DynamoDB tables to keep Workload and Contro
 | `autorecover-orders` | Workload | `order_id` (String) | — | Written by `Order Service`; conditionally updated by `Payment Service` |
 | `autorecover-idempotency` | Workload | `idempotency_lookup` (`customer_id#idempotency_key`) | `ttl` (Number, epoch sec) | Conditional `PutItem` + `ConsistentRead=True` lookup by `Order Service` |
 | `autorecover-routing-config` | Control / Shared | `config_id` (String) | — | `ConsistentRead=True` by `Inventory Router`; conditional `version` + lock writes by `Recovery Worker` |
-| `autorecover-incidents` | Control | `incident_id` (String) | GSI `gsi-status-updated`: PK `status`, SK `updated_at` | Conditional state-transition writes by `Recovery Worker`; read by `FastAPI` |
+| `autorecover-incidents` | Control | `incident_id` (String) | GSI `gsi-status-updated`: PK `status`, SK `updated_at` | Conditional state-transition writes by `Recovery Worker`; bounded GSI `Query` reads by `FastAPI` |
+| `autorecover-recovery-actions` | Control | `action_id` (String) | GSI `gsi-incident-id`: PK `incident_id`, SK `requested_at` | Execution attempts & suppressed (`REJECTED`, `attempt_number: 0`) decisions written by `Recovery Policy Engine` / `Recovery Worker`; read by `FastAPI` |
 | `autorecover-policies` | Control | `policy_id` (String) | — | Read by `Recovery Worker` & `FastAPI` |
 | `autorecover-audit-logs` | Control | `incident_id` (String) | SK `occurred_at#audit_id` (String) | Append-only writes by `Recovery Worker`; read by `FastAPI` |
 | `autorecover-evaluation-runs` | Control | `run_id` (String) | — | Written/read by Evaluation Runner & `FastAPI` |
@@ -262,6 +263,7 @@ All state transitions must use DynamoDB conditional writes (`ConditionExpression
 
 - **`action_type` values:** `INVENTORY_FAILOVER` | `OPEN_CIRCUIT_BREAKER` | `QUEUE_BACKLOG_MITIGATION` | `TRAFFIC_THROTTLING`
 - **`status` values:** `REQUESTED` | `RUNNING` | `SUCCEEDED` | `FAILED` | `REJECTED`
+- **Optional additive field:** `suppression_reason` (`string | null`) is recorded by the Recovery Policy Engine when an evaluation is suppressed (`status: "REJECTED"`, `attempt_number: 0`) so suppressed decisions remain auditable without inflating retry counts.
 
 ---
 
