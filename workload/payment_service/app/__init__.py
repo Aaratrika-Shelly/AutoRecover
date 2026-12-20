@@ -1,0 +1,1 @@
+"""AutoRecover Payment Service package."""
