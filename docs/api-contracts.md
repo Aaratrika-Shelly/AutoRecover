@@ -30,7 +30,7 @@ Even where both planes share `/api/v1` path conventions, public HTTP routes are 
 | `GET /api/v1/recovery/actions/{action_id}` | Control Plane | `FastAPI Recovery API` | Retrieve recovery action execution status |
 | `GET /api/v1/metrics` | Control Plane | `FastAPI Recovery API` | Baseline vs. AutoRecover evaluation runs |
 | `POST /api/v1/simulations/flash-sale` *(Optional)* | Control Plane | `FastAPI Recovery API` | Optional dashboard trigger/status hook |
-
+| `POST /api/v1/simulation/faults` *(Proposed)* | Control Plane | `FastAPI Recovery API` | Simulator-admin fault activation and cleanup; pending implementation |
 ---
 
 ## 2. Endpoint Access & Authentication Matrix
@@ -42,7 +42,7 @@ Even where both planes share `/api/v1` path conventions, public HTTP routes are 
 | **Operator Control APIs** | `POST /api/v1/recovery/actions`, `POST /api/v1/simulations/flash-sale` *(optional)* | Authenticated operator API key / authorizer required |
 | **Internal Workload Lambdas** | `Inventory Router`, `Inventory A`, `Inventory B`, `Payment Service` | **Not exposed on public API Gateway.** Invoked service-to-service via AWS IAM (`lambda:InvokeFunction` or SQS event source mapping) |
 | **Control-Plane Worker** | `Recovery Worker` | AWS IAM execution role for CloudWatch, EventBridge, DynamoDB, and `lambda:InvokeFunction` |
-
+| **Simulator Admin API (Proposed)** | `POST /api/v1/simulation/faults` | `X-Admin-Api-Key`; protected administrative endpoint, pending implementation |
 ---
 
 ## 3. Unified HTTP Error Envelope (All HTTP Endpoints)
@@ -398,7 +398,107 @@ Response (`202 Accepted`):
   "message": "Flash-sale evaluation run initiated"
 }
 ```
+### 4.11 Proposed Fault Injection Control API (Simulator Admin)
 
+**Status: Proposed contract — pending Control Plane implementation and deployment.**
+
+This endpoint is intended to allow the Flash Sale Simulator to activate and deactivate controlled faults against workload services during simulation runs.
+
+The endpoint is referenced by the simulator implementation but is **not currently implemented or deployed** in the Control Plane or `infrastructure/template.yaml`.
+
+The request and response formats below define the expected integration contract. They do not imply that the endpoint or its underlying storage mechanism currently exists.
+
+**Endpoint:**
+
+`POST /api/v1/simulation/faults`
+
+**Authentication:**
+
+- Header: `X-Admin-Api-Key: <secret>`
+- Requests must be authenticated using an administrative API key.
+- The API key must not be exposed in frontend/browser code.
+
+**Activation Request:**
+
+The simulator sends this request to activate a fault:
+
+```json
+{
+  "run_id": "sim-run-12345",
+  "target_service": "inventory-a",
+  "fault_type": "LATENCY",
+  "enabled": true,
+  "delay_ms": 3000,
+  "duration_seconds": 60
+}
+```
+
+Supported fault types:
+
+| Fault type | Additional field | Description |
+|---|---|---|
+| `LATENCY` | `delay_ms` | Adds artificial latency to requests |
+| `UNAVAILABLE` | None | Simulates service unavailability |
+| `ERROR_RATE` | `error_rate` | Configures the proportion of requests that should fail |
+
+Supported targets: `inventory-a`, `inventory-b`.
+
+For `ERROR_RATE`, the `error_rate` field must be greater than `0` and at most `1`.
+
+**Activation Response (`200 OK`):**
+
+```json
+{
+  "version": 3
+}
+```
+
+The returned version identifies the fault configuration version and is required for conditional cleanup.
+
+**Deactivation Request:**
+
+After traffic generation, the simulator attempts to deactivate the fault:
+
+```json
+{
+  "run_id": "sim-run-12345",
+  "target_service": "inventory-a",
+  "enabled": false,
+  "version": 3
+}
+```
+
+The backend must validate the `run_id` and `version` before applying the update. A stale version or mismatched run must not deactivate a newer simulation's fault configuration.
+
+**Deactivation Response (`200 OK`):**
+
+```json
+{
+  "version": 4
+}
+```
+
+**Expected Error Responses:**
+
+| HTTP Status | Meaning |
+|---|---|
+| `400` | Invalid fault configuration |
+| `401` | Missing or invalid admin API key |
+| `403` | Caller is not authorized |
+| `409` | Configuration version conflict or stale simulation run |
+| `422` | Request schema validation failure |
+| `500` | Unexpected server-side failure |
+
+Error responses must follow the unified HTTP error envelope defined in Section 3.
+
+**Implementation Notes:**
+
+- Fault activation and deactivation must be scoped to a simulation `run_id`.
+- Configuration updates must use version-aware conditional updates to prevent stale cleanup requests from modifying newer simulation configurations.
+- The backend must enforce the configured fault duration and define safe cleanup behaviour if a simulator process terminates unexpectedly.
+- The underlying persistence mechanism and workload-side fault application mechanism remain implementation responsibilities of the Control Plane and Workload API owners.
+
+**Integration Status:** Pending implementation, deployment, and coordination with the Control Plane and Workload API owners.
 ---
 
 ## 5. Workload Public HTTP Endpoints (`Order Service`)
