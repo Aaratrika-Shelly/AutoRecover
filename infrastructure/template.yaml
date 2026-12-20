@@ -261,23 +261,133 @@ Resources:
 
   RecoveryWorkerFunction:
     Type: AWS::Serverless::Function
-    DependsOn:
-      - EventDeduplicationTable
     Properties:
       FunctionName: autorecover-recovery-worker
-      Description: Control-plane Recovery Worker ingesting and normalizing EventBridge alarm events.
-      CodeUri: ../control-plane/recovery_worker/
-      Handler: app.handler.lambda_handler
-      Timeout: 30
+      Description: Control-plane Recovery Worker orchestrating incident diagnosis, policy evaluation, failover, and verification.
+      CodeUri: ../control-plane/
+      Handler: recovery_worker_lambda.lambda_handler
+      Timeout: 45
+      MemorySize: 512
       Environment:
         Variables:
-          EVENT_DEDUP_TABLE: autorecover-event-dedup
+          EVENT_DEDUP_TABLE:
+            Ref: EventDeduplicationTable
           DEDUP_TTL_SECONDS: '900'
           LEASE_SECONDS: '60'
           ALARM_PREFIX: autorecover-
+          ROUTING_TABLE:
+            Ref: RoutingConfigTable
+          ROUTING_CONFIG_ID: inventory-routing
+          INCIDENTS_TABLE:
+            Ref: IncidentsTable
+          INCIDENTS_STATUS_GSI: gsi-status-updated
+          AUDIT_LOGS_TABLE:
+            Ref: AuditLogsTable
+          ACTIONS_TABLE:
+            Ref: RecoveryActionsTable
+          ACTIONS_INCIDENT_GSI: gsi-incident-id
+          POLICIES_TABLE:
+            Ref: PoliciesTable
+          GUARDRAILS_TABLE:
+            Ref: PolicyGuardrailsTable
+          INVENTORY_A_FUNCTION:
+            Ref: InventoryServiceAFunction
+          INVENTORY_B_FUNCTION:
+            Ref: InventoryServiceBFunction
+          WORKLOAD_CHECKOUT_URL:
+            Fn::Sub: "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/api/v1/checkout"
+          VERIFICATION_SKU: SKU-123
+          VERIFICATION_TIMEOUT_SECONDS: '5.0'
+          VERIFICATION_MAX_ATTEMPTS: '2'
+          HEALTH_CHECK_TIMEOUT_SECONDS: '5.0'
+          RECOVERY_LOCK_SECONDS: '60'
+          DEFAULT_COOLDOWN_SECONDS: '60'
+          DEFAULT_MAX_RETRIES: '2'
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: autorecover-event-dedup
+        - Statement:
+            - Sid: EventDedupLeaseState
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource:
+                Fn::GetAtt:
+                  - EventDeduplicationTable
+                  - Arn
+            - Sid: RoutingConfigLockAndFailover
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource:
+                Fn::GetAtt:
+                  - RoutingConfigTable
+                  - Arn
+            - Sid: IncidentLifecycleState
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - Fn::GetAtt:
+                    - IncidentsTable
+                    - Arn
+                - Fn::Sub: "${IncidentsTable.Arn}/index/gsi-status-updated"
+            - Sid: AppendOnlyAuditLogs
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                Fn::GetAtt:
+                  - AuditLogsTable
+                  - Arn
+            - Sid: RecoveryActionHistory
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - Fn::GetAtt:
+                    - RecoveryActionsTable
+                    - Arn
+                - Fn::Sub: "${RecoveryActionsTable.Arn}/index/gsi-incident-id"
+            - Sid: RecoveryPoliciesRead
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                Fn::GetAtt:
+                  - PoliciesTable
+                  - Arn
+            - Sid: RecoveryGuardrailsState
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource:
+                Fn::GetAtt:
+                  - PolicyGuardrailsTable
+                  - Arn
+            - Sid: StandbyHealthCheckInvoke
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                - Fn::GetAtt:
+                    - InventoryServiceAFunction
+                    - Arn
+                - Fn::GetAtt:
+                    - InventoryServiceBFunction
+                    - Arn
 
   MonitoringEventDLQ:
     Type: AWS::SQS::Queue
@@ -565,6 +675,30 @@ Resources:
           Projection:
             ProjectionType: ALL
 
+  PoliciesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-policies
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: policy_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: policy_id
+          KeyType: HASH
+
+  PolicyGuardrailsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-policy-guardrails
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: guardrail_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: guardrail_key
+          KeyType: HASH
+
   ControlPlaneApi:
     Type: AWS::Serverless::Api
     Properties:
@@ -847,6 +981,16 @@ Outputs:
     Description: Control-plane DynamoDB recovery actions table name
     Value:
       Ref: RecoveryActionsTable
+
+  PoliciesTableName:
+    Description: Control-plane DynamoDB recovery policies table name
+    Value:
+      Ref: PoliciesTable
+
+  PolicyGuardrailsTableName:
+    Description: Control-plane DynamoDB recovery guardrails table name
+    Value:
+      Ref: PolicyGuardrailsTable
 
   IncidentManagementApiFunctionArn:
     Description: Incident Management API Lambda ARN

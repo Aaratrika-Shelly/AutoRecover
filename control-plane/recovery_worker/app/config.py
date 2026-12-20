@@ -70,6 +70,26 @@ class WorkerSettings:
     alarm_mappings: dict[str, AlarmMappingRule] = field(
         default_factory=lambda: dict(DEFAULT_ALARM_MAPPINGS)
     )
+    aws_region: str = "ap-south-1"
+    routing_table: str = "autorecover-routing-config"
+    routing_config_id: str = "inventory-routing"
+    incidents_table: str = "autorecover-incidents"
+    incidents_status_gsi: str = "gsi-status-updated"
+    audit_logs_table: str = "autorecover-audit-logs"
+    actions_table: str = "autorecover-recovery-actions"
+    actions_incident_gsi: str = "gsi-incident-id"
+    policies_table: str = "autorecover-policies"
+    guardrails_table: str = "autorecover-policy-guardrails"
+    inventory_a_function: str = "autorecover-inventory-a"
+    inventory_b_function: str = "autorecover-inventory-b"
+    workload_checkout_url: str = ""
+    verification_sku: str = "SKU-123"
+    verification_timeout_seconds: float = 5.0
+    verification_max_attempts: int = 2
+    health_check_timeout_seconds: float = 5.0
+    recovery_lock_seconds: int = 60
+    default_cooldown_seconds: int = 60
+    default_max_retries: int = 2
 
     @classmethod
     def from_env(cls) -> "WorkerSettings":
@@ -83,4 +103,58 @@ class WorkerSettings:
             alarm_prefix=os.environ.get("ALARM_PREFIX", "autorecover-"),
             log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
             alarm_mappings=_load_alarm_mappings(os.environ.get("ALARM_MAPPING_JSON")),
+            aws_region=(
+                os.environ.get("AWS_REGION")
+                or os.environ.get("AWS_DEFAULT_REGION")
+                or "ap-south-1"
+            ),
+            routing_table=os.environ.get(
+                "ROUTING_TABLE", "autorecover-routing-config"
+            ),
+            routing_config_id=os.environ.get(
+                "ROUTING_CONFIG_ID", "inventory-routing"
+            ),
+            incidents_table=os.environ.get(
+                "INCIDENTS_TABLE", "autorecover-incidents"
+            ),
+            incidents_status_gsi=os.environ.get(
+                "INCIDENTS_STATUS_GSI", "gsi-status-updated"
+            ),
+            audit_logs_table=os.environ.get(
+                "AUDIT_LOGS_TABLE", "autorecover-audit-logs"
+            ),
+            actions_table=os.environ.get(
+                "ACTIONS_TABLE", "autorecover-recovery-actions"
+            ),
+            actions_incident_gsi=os.environ.get(
+                "ACTIONS_INCIDENT_GSI", "gsi-incident-id"
+            ),
+            policies_table=os.environ.get("POLICIES_TABLE", "autorecover-policies"),
+            guardrails_table=os.environ.get(
+                "GUARDRAILS_TABLE", "autorecover-policy-guardrails"
+            ),
+            inventory_a_function=os.environ.get(
+                "INVENTORY_A_FUNCTION", "autorecover-inventory-a"
+            ),
+            inventory_b_function=os.environ.get(
+                "INVENTORY_B_FUNCTION", "autorecover-inventory-b"
+            ),
+            workload_checkout_url=os.environ.get("WORKLOAD_CHECKOUT_URL", ""),
+            verification_sku=os.environ.get("VERIFICATION_SKU", "SKU-123"),
+            verification_timeout_seconds=float(
+                os.environ.get("VERIFICATION_TIMEOUT_SECONDS", "5.0")
+            ),
+            verification_max_attempts=int(
+                os.environ.get("VERIFICATION_MAX_ATTEMPTS", "2")
+            ),
+            health_check_timeout_seconds=float(
+                os.environ.get("HEALTH_CHECK_TIMEOUT_SECONDS", "5.0")
+            ),
+            recovery_lock_seconds=int(
+                os.environ.get("RECOVERY_LOCK_SECONDS", "60")
+            ),
+            default_cooldown_seconds=int(
+                os.environ.get("DEFAULT_COOLDOWN_SECONDS", "60")
+            ),
+            default_max_retries=int(os.environ.get("DEFAULT_MAX_RETRIES", "2")),
         )

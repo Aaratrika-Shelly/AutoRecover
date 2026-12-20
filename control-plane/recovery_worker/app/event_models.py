@@ -84,4 +84,5 @@ class IngestionOutcome(BaseModel):
     event_id: str | None = None
     deduplication_key: str | None = None
     normalized_event: NormalisedIncidentEvent | None = None
+    orchestration: dict[str, Any] | None = None
     reason: str | None = None
