@@ -83,6 +83,49 @@ Resources:
         - DynamoDBCrudPolicy:
             TableName: autorecover-reservations
 
+  RoutingConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-routing-config
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: config_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: config_id
+          KeyType: HASH
+
+  InventoryRouterFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - RoutingConfigTable
+      - InventoryServiceAFunction
+      - InventoryServiceBFunction
+    Properties:
+      FunctionName: autorecover-inventory-router
+      Description: Internal Lambda that routes inventory requests to the configured active target.
+      CodeUri: ../workload/inventory_router/
+      Handler: app.handler.lambda_handler
+      Environment:
+        Variables:
+          ROUTING_CONFIG_TABLE: autorecover-routing-config
+          INVENTORY_A_FUNCTION: autorecover-inventory-a
+          INVENTORY_B_FUNCTION: autorecover-inventory-b
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: autorecover-routing-config
+        - Statement:
+            Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+            Resource:
+              - Fn::GetAtt:
+                  - InventoryServiceAFunction
+                  - Arn
+              - Fn::GetAtt:
+                  - InventoryServiceBFunction
+                  - Arn
+
   InventoryServiceBFunction:
     Type: AWS::Serverless::Function
     DependsOn:
@@ -123,4 +166,14 @@ Outputs:
     Value:
       Fn::GetAtt:
         - InventoryServiceBFunction
+        - Arn
+  RoutingConfigTableName:
+    Description: Shared inventory routing configuration table
+    Value:
+      Ref: RoutingConfigTable
+  InventoryRouterArn:
+    Description: ARN of internal Inventory Router Lambda
+    Value:
+      Fn::GetAtt:
+        - InventoryRouterFunction
         - Arn
