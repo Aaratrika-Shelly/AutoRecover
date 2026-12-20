@@ -6,9 +6,15 @@ import logging
 from typing import Any, Callable
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from app.config import WorkerSettings
 from app.deduplication import DynamoDBEventDeduplicator
-from app.event_models import IngestionOutcome, NormalisedIncidentEvent
+from app.event_models import (
+    IngestionOutcome,
+    NormalisedIncidentEvent,
+    OperatorRecoveryEvent,
+)
 from app.event_normalizer import (
     InvalidMonitoringEventError,
     UnsupportedMonitoringEventError,
@@ -60,6 +66,78 @@ def _configure_logger(level: str) -> logging.Logger:
     return logger
 
 
+def _handle_operator_event(
+    raw_event: dict[str, Any],
+    *,
+    request_id: str,
+    active_settings: WorkerSettings,
+    use_cached_orchestrator: bool,
+    deduplicator: DynamoDBEventDeduplicator | None,
+    orchestrator: RecoveryOrchestrator | None,
+    logger: logging.Logger,
+) -> dict[str, Any]:
+    try:
+        op_event = OperatorRecoveryEvent.model_validate(raw_event)
+    except ValidationError as exc:
+        logger.warning(
+            f"Malformed operator recovery event: {exc.errors()[0]['msg']}",
+            extra={"structured_fields": {"request_id": request_id, "status": "INVALID_EVENT"}},
+        )
+        return IngestionOutcome(
+            status="INVALID_EVENT",
+            reason=f"Malformed operator recovery event: {exc.errors()[0]['msg']}",
+        ).model_dump()
+
+    dedup_key = f"operator:{op_event.action_id}:{op_event.idempotency_key}"
+    synthetic_norm = NormalisedIncidentEvent(
+        event_id=op_event.action_id,
+        event_type="SERVICE_HEALTH_CHANGED",
+        source=op_event.source,
+        occurred_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        root_service=op_event.target_service,
+        failure_type="UNKNOWN",
+        severity="HIGH",
+        deduplication_key=dedup_key,
+        details={"alarm_state": "OPERATOR_REQUESTED", "incident_id": op_event.incident_id},
+    )
+
+    active_dedup = deduplicator or DynamoDBEventDeduplicator(
+        table_name=active_settings.event_dedup_table,
+        ttl_seconds=active_settings.dedup_ttl_seconds,
+        lease_seconds=active_settings.lease_seconds,
+    )
+    if not active_dedup.try_acquire_lease(synthetic_norm, lease_owner=request_id):
+        return IngestionOutcome(
+            status="DUPLICATE_IGNORED",
+            event_id=op_event.action_id,
+            deduplication_key=dedup_key,
+            reason="Duplicate or in-flight operator recovery invocation",
+        ).model_dump()
+
+    try:
+        active_orchestrator = orchestrator or (
+            _get_orchestrator(active_settings)
+            if use_cached_orchestrator
+            else RecoveryOrchestrator.create(settings=active_settings)
+        )
+        outcome = active_orchestrator.process_operator_action(op_event)
+    except Exception as exc:
+        active_dedup.mark_failed(
+            dedup_key,
+            lease_owner=request_id,
+            error_message=str(exc),
+        )
+        raise
+
+    active_dedup.mark_completed(dedup_key, lease_owner=request_id)
+    return IngestionOutcome(
+        status="PROCESSED",
+        event_id=op_event.action_id,
+        deduplication_key=dedup_key,
+        orchestration=outcome.model_dump(),
+    ).model_dump()
+
+
 def lambda_handler(
     event: dict[str, Any],
     context: Any = None,
@@ -73,6 +151,21 @@ def lambda_handler(
     active_settings = settings or WorkerSettings.from_env()
     logger = _configure_logger(active_settings.log_level)
     request_id = getattr(context, "aws_request_id", None) or f"req-{uuid4().hex[:8]}"
+
+    if (
+        isinstance(event, dict)
+        and event.get("source") == "autorecover.control_plane_api"
+        and event.get("detail-type") == "Operator Recovery Action Requested"
+    ):
+        return _handle_operator_event(
+            event,
+            request_id=request_id,
+            active_settings=active_settings,
+            use_cached_orchestrator=settings is None,
+            deduplicator=deduplicator,
+            orchestrator=orchestrator,
+            logger=logger,
+        )
 
     try:
         normalized = normalize_eventbridge_alarm(event, settings=active_settings)

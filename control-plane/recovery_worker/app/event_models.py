@@ -56,6 +56,28 @@ class EventBridgeAlarmEvent(BaseModel):
     detail: CloudWatchAlarmDetail
 
 
+class OperatorRecoveryEvent(BaseModel):
+    """Operator-triggered recovery action invocation from Control-Plane API."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    source: Literal["autorecover.control_plane_api"]
+    detail_type: Literal["Operator Recovery Action Requested"] = Field(
+        alias="detail-type"
+    )
+    action_id: str = Field(min_length=1)
+    incident_id: str = Field(min_length=1)
+    action_type: Literal[
+        "INVENTORY_FAILOVER",
+        "OPEN_CIRCUIT_BREAKER",
+        "QUEUE_BACKLOG_MITIGATION",
+        "TRAFFIC_THROTTLING",
+    ]
+    target_service: str = Field(min_length=1)
+    idempotency_key: str = Field(min_length=1)
+    requested_by: str = "operator"
+
+
 class NormalisedIncidentEvent(BaseModel):
     """Provider-agnostic internal incident event schema (docs/schemas.md)."""
 

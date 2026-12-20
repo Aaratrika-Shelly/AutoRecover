@@ -95,23 +95,51 @@ def test_audit_logs_and_recovery_actions_tables_match_contracts() -> None:
     ]
 
 
-def test_incident_api_lambda_is_read_only_and_isolated_on_control_plane_api() -> None:
+def test_incident_api_lambda_is_isolated_on_control_plane_api_with_least_privilege_iam() -> None:
     resources = _load_template()["Resources"]
     assert "ControlPlaneApi" in resources
+    assert "EvaluationRunsTable" in resources
+
+    eval_table = resources["EvaluationRunsTable"]["Properties"]
+    assert eval_table["TableName"] == "autorecover-evaluation-runs"
+    assert eval_table["KeySchema"] == [{"AttributeName": "run_id", "KeyType": "HASH"}]
+    assert eval_table["GlobalSecondaryIndexes"][0]["IndexName"] == "gsi-mode-started"
 
     fn_resource = resources["IncidentManagementApiFunction"]
     assert "DependsOn" not in fn_resource
     fn = fn_resource["Properties"]
-    assert fn["CodeUri"] == "../control-plane/api/"
-    assert fn["Handler"] == "app.main.lambda_handler"
+    assert fn["CodeUri"] == "../control-plane/"
+    assert fn["Handler"] == "api_lambda.lambda_handler"
+    assert fn["MemorySize"] >= 512
 
     # All events bind to the dedicated ControlPlaneApi (not workload ServerlessRestApi).
+    expected_routes = {
+        ("/api/v1/health", "GET"),
+        ("/api/v1/services", "GET"),
+        ("/api/v1/dependency-graph", "GET"),
+        ("/api/v1/routing/inventory", "GET"),
+        ("/api/v1/incidents", "GET"),
+        ("/api/v1/incidents/{incident_id}", "GET"),
+        ("/api/v1/incidents/{incident_id}/actions", "GET"),
+        ("/api/v1/recovery/actions/{action_id}", "GET"),
+        ("/api/v1/recovery/actions", "POST"),
+        ("/api/v1/metrics", "GET"),
+        ("/api/v1/simulations/flash-sale", "GET"),
+        ("/api/v1/simulations/flash-sale", "POST"),
+        ("/api/v1/simulations/flash-sale/stop", "POST"),
+    }
+    observed_routes = set()
     for event_cfg in fn["Events"].values():
-        assert event_cfg["Properties"]["RestApiId"] == {"Ref": "ControlPlaneApi"}
-        assert event_cfg["Properties"]["Method"] == "GET"
+        props = event_cfg["Properties"]
+        assert props["RestApiId"] == {"Ref": "ControlPlaneApi"}
+        observed_routes.add((props["Path"], props["Method"]))
+    assert expected_routes.issubset(observed_routes)
 
-    # Strictly read-only DynamoDB actions (no Scan, PutItem, UpdateItem, DeleteItem, or Lambda invoke).
-    all_actions: set[str] = set()
-    for stmt in fn["Policies"][0]["Statement"]:
-        all_actions.update(stmt["Action"])
-    assert all_actions == {"dynamodb:GetItem", "dynamodb:Query"}
+    # No wildcard IAM resources and no Scan on incidents/audit/actions/evaluation tables.
+    statements = {stmt["Sid"]: stmt for stmt in fn["Policies"][0]["Statement"]}
+    for stmt in statements.values():
+        assert stmt["Resource"] != "*"
+    assert "dynamodb:Scan" not in statements["ReadIncidentsAndStatusGsi"]["Action"]
+    assert "dynamodb:Scan" not in statements["RecoveryActionsReadAndGuardrailReserve"]["Action"]
+    assert "dynamodb:Scan" not in statements["EvaluationRunsAndModeGsi"]["Action"]
+    assert statements["InvokeWorkerAndStandbyHealth"]["Action"] == ["lambda:InvokeFunction"]

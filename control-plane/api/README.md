@@ -1,61 +1,45 @@
-# AutoRecover Incident Management API
+# AutoRecover Incident Management & Control-Plane API
 
-Dashboard-facing, read-only Control-Plane FastAPI service (packaged for AWS Lambda via Mangum) exposing incidents, append-only audit timelines, and recovery action history from DynamoDB.
+Dashboard-facing and operator Control-Plane FastAPI service (packaged for AWS Lambda via Mangum) exposing service health, dependency topology, inventory routing configuration, bounded incident queries, append-only audit timelines, recovery action history, guardrailed manual recovery actions, evaluation metrics, and flash-sale simulation controls.
 
 ## Endpoints Implemented (Issue #16)
 
-| Method & Path | Purpose |
-|---|---|
-| `GET /api/v1/incidents` | Paginated bounded listing via `gsi-status-updated` (`status`, `root_service`, `severity`, `limit`, `next_token`) |
-| `GET /api/v1/incidents/{incident_id}` | Incident record + chronological append-only `audit_logs` |
-| `GET /api/v1/incidents/{incident_id}/actions` | Paginated recovery history via `gsi-incident-id` (attempts + suppressed `REJECTED` decisions) |
-| `GET /api/v1/recovery/actions/{action_id}` | Individual recovery action detail |
-
-### Intentionally Out of Scope / Pending Dependencies
-
-- `POST /api/v1/recovery/actions` is **not** implemented yet because the Recovery Policy Engine (`#14`, PR #28) and Recovery Worker (`#15`) are not merged into `main`. It will be wired strictly through that workflow so operator actions never bypass recovery guardrails.
-- `GET /api/v1/health`, `/services`, `/dependency-graph`, `/routing/inventory`, and `/metrics` are reserved for their respective issues/PRs.
+| Method & Path | Auth | Purpose |
+|---|---|---|
+| `GET /api/v1/health` | Dashboard/Operator | Control-Plane API process health |
+| `GET /api/v1/services` | Dashboard/Operator | Workload/control-plane services and observed health |
+| `GET /api/v1/dependency-graph` | Dashboard/Operator | NetworkX dependency topology with active routing metadata |
+| `GET /api/v1/routing/inventory` | Dashboard/Operator | Read-only active/standby inventory routing configuration |
+| `GET /api/v1/incidents` | Dashboard/Operator | Paginated bounded listing via `gsi-status-updated` (`status`, `root_service`, `severity`, `limit`, `next_token`) |
+| `GET /api/v1/incidents/{incident_id}` | Dashboard/Operator | Incident record + chronological append-only `audit_logs` |
+| `GET /api/v1/incidents/{incident_id}/actions` | Dashboard/Operator | Paginated recovery history via `gsi-incident-id` (attempts + suppressed `REJECTED` decisions) |
+| `GET /api/v1/recovery/actions/{action_id}` | Dashboard/Operator | Individual recovery action detail |
+| `POST /api/v1/recovery/actions` | Operator only | Guardrailed manual recovery action validated via `RecoveryPolicyEvaluator` and dispatched to `RecoveryWorkerFunction` (`202 Accepted`) |
+| `GET /api/v1/metrics` | Dashboard/Operator | Baseline vs. AutoRecover evaluation run metrics (`run_id`, `mode`) |
+| `GET /api/v1/simulations/flash-sale` | Dashboard/Operator | Latest flash-sale simulation status |
+| `POST /api/v1/simulations/flash-sale` | Operator only | Start/persist a flash-sale simulation run (`202 Accepted`) |
+| `POST /api/v1/simulations/flash-sale/stop` | Operator only | Stop an active flash-sale simulation run |
 
 ## DynamoDB Access Patterns (No Table Scans)
 
 - **`autorecover-incidents`** (`PK: incident_id`, single GSI `gsi-status-updated`: `PK: status`, `SK: updated_at`)
   - Single-status listing runs one bounded `Query` (`ScanIndexForward=False`, `Limit=limit`).
   - Unfiltered listing queries each canonical status partition on `gsi-status-updated` with `Limit=limit`, merge-sorts descending by `(updated_at, incident_id)`, and encodes per-partition continuation keys in `next_token`.
-  - Secondary filters (`root_service`, `severity`) apply strictly to the bounded query result set. Filtered pages may return fewer than `limit` items while `next_token` is non-null.
+  - Secondary filters (`root_service`, `severity`) apply strictly to the bounded query result set.
   - Strictly **1 GSI** is defined for incident listing.
-- **`autorecover-audit-logs`** (`PK: incident_id`, `SK: occurred_at#audit_id`) — chronological `Query` (`ScanIndexForward=True`).
-- **`autorecover-recovery-actions`** (`PK: action_id`, GSI `gsi-incident-id`: `PK: incident_id`, `SK: requested_at`) — aligned with PR #28 (`control-plane/recovery_policy/`). Exposes `REQUESTED`, `RUNNING`, `SUCCEEDED`, `FAILED`, and `REJECTED` (suppressed evaluations with `attempt_number: 0` and optional `suppression_reason`).
+- **`autorecover-audit-logs`** (`PK: incident_id`, `SK: occurred_at#audit_id`) — chronological `Query` (`ScanIndexForward=True`) and append-only `PutItem` for operator requests.
+- **`autorecover-recovery-actions`** (`PK: action_id`, GSI `gsi-incident-id`: `PK: incident_id`, `SK: requested_at`) — queries history and reserves operator-triggered `REQUESTED` actions through `RecoveryPolicyEvaluator`.
+- **`autorecover-evaluation-runs`** (`PK: run_id`, GSI `gsi-mode-started`: `PK: mode`, `SK: started_at`) — queries metrics and simulation runs without table scans.
 
 ## Authentication
 
-All implemented read endpoints fail closed and require either:
-- `X-Dashboard-API-Key` matching `DASHBOARD_API_KEY`, or
-- `X-Operator-API-Key` matching `OPERATOR_API_KEY` (verified with `hmac.compare_digest`).
-
-The reusable `require_operator_auth` dependency rejects dashboard-only keys with `403 FORBIDDEN` and missing/invalid credentials with `401 UNAUTHORIZED`.
-
-## Environment Variables
-
-| Variable | Default | Description |
-|---|---|---|
-| `INCIDENTS_TABLE` | `autorecover-incidents` | DynamoDB incidents table |
-| `AUDIT_LOGS_TABLE` | `autorecover-audit-logs` | DynamoDB append-only audit logs table |
-| `RECOVERY_ACTIONS_TABLE` | `autorecover-recovery-actions` | DynamoDB recovery actions table |
-| `INCIDENTS_STATUS_GSI` | `gsi-status-updated` | Incident status GSI name |
-| `ACTIONS_INCIDENT_GSI` | `gsi-incident-id` | Recovery action incident GSI name |
-| `DASHBOARD_API_KEY` | `""` | Shared secret for dashboard reads (fail-closed) |
-| `OPERATOR_API_KEY` | `""` | Shared secret for operator endpoints (fail-closed) |
-| `LOG_LEVEL` | `INFO` | Logging level |
-
-## Error Handling & Polling
-
-- Every error (including FastAPI `422` validation errors, `401`/`403`, `404`, and `500`/`503`) uses the unified envelope from `docs/api-contracts.md` §3 (`{"error": {"code", "message", "request_id", "details"}}`).
-- Designed for lightweight periodic REST polling (~2s interval): list responses omit nested recovery action histories and audit timelines. No WebSockets or stale caches are introduced.
+All endpoints fail closed:
+- Dashboard read endpoints accept `X-Dashboard-API-Key` or `X-Operator-API-Key` (verified with `hmac.compare_digest`).
+- Operator endpoints (`POST /api/v1/recovery/actions`, `POST /api/v1/simulations/flash-sale*`) require `X-Operator-API-Key` (`require_operator_auth`), rejecting dashboard-only keys with `403 FORBIDDEN` and missing/invalid credentials with `401 UNAUTHORIZED`.
 
 ## Running Tests Locally
 
 ```bash
 cd control-plane/api
-python3 -m pip install -r requirements-dev.txt
-pytest -v
+../../.venv/bin/pytest -v
 ```

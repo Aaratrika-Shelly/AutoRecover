@@ -804,3 +804,79 @@ def test_sam_entrypoint_and_template_worker_permissions() -> None:
     assert statements["AppendOnlyAuditLogs"]["Action"] == ["dynamodb:PutItem"]
     assert "dynamodb:DeleteItem" not in statements["AppendOnlyAuditLogs"]["Action"]
     assert statements["StandbyHealthCheckInvoke"]["Action"] == ["lambda:InvokeFunction"]
+
+
+def test_operator_recovery_event_executes_failover_and_verification(env_setup) -> None:
+    clock = FakeClock()
+    fake_lambda = FakeLambdaClient()
+
+    def ok_post(url: str, payload: dict[str, Any], timeout: float):
+        return 202, {
+            "order_id": "order-op-verify-1",
+            "status": "PENDING_PAYMENT",
+            "reservation_id": "res-op-1",
+        }
+
+    env_setup.resource.Table("autorecover-incidents").put_item(
+        Item={
+            "incident_id": "inc-op-worker-1",
+            "root_service": "inventory-a",
+            "failure_type": "HIGH_LATENCY",
+            "severity": "HIGH",
+            "status": "DIAGNOSING",
+            "blast_radius": ["inventory-router", "order-service"],
+            "recovery_action_id": None,
+            "retry_count": 0,
+            "detected_at": "2026-12-20T17:58:00Z",
+            "updated_at": "2026-12-20T17:59:00Z",
+            "resolved_at": None,
+        }
+    )
+    env_setup.resource.Table("autorecover-recovery-actions").put_item(
+        Item={
+            "action_id": "act-op-worker-1",
+            "incident_id": "inc-op-worker-1",
+            "policy_id": "pol-inventory-failover",
+            "action_type": "INVENTORY_FAILOVER",
+            "target_service": "inventory-b",
+            "status": "REQUESTED",
+            "attempt_number": 1,
+            "idempotency_key": "inc-op-worker-1:INVENTORY_FAILOVER:attempt-1",
+            "operator_idempotency_key": "manual-op-1",
+            "requested_at": "2026-12-20T17:59:30Z",
+            "message": "Operator requested failover",
+        }
+    )
+
+    orchestrator = RecoveryOrchestrator.create(
+        settings=env_setup.settings,
+        dynamodb_resource=env_setup.resource,
+        dynamodb_client=env_setup.client,
+        lambda_client=fake_lambda,
+        http_post=ok_post,
+        clock=clock,
+    )
+
+    outcome = lambda_handler(
+        {
+            "source": "autorecover.control_plane_api",
+            "detail-type": "Operator Recovery Action Requested",
+            "action_id": "act-op-worker-1",
+            "incident_id": "inc-op-worker-1",
+            "action_type": "INVENTORY_FAILOVER",
+            "target_service": "inventory-b",
+            "idempotency_key": "manual-op-1",
+            "requested_by": "operator",
+        },
+        env_setup.context,
+        settings=env_setup.settings,
+        deduplicator=env_setup.dedup,
+        orchestrator=orchestrator,
+    )
+    assert outcome["status"] == "PROCESSED"
+    assert outcome["orchestration"]["status"] == "RECOVERED"
+    assert outcome["orchestration"]["action_id"] == "act-op-worker-1"
+    routing = env_setup.resource.Table("autorecover-routing-config").get_item(
+        Key={"config_id": "inventory-routing"}
+    )["Item"]
+    assert routing["active_inventory"] == "inventory-b"

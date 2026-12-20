@@ -74,6 +74,30 @@ class NotFoundError(ApiError):
         )
 
 
+class StateConflictError(ApiError):
+    """Raised when an operation violates state, policy, or guardrail constraints."""
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            status_code=409,
+            code="STATE_CONFLICT",
+            message=message,
+            details=details,
+        )
+
+
+class IdempotencyConflictError(ApiError):
+    """Raised when an idempotency key is reused with different parameters."""
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            status_code=409,
+            code="IDEMPOTENCY_CONFLICT",
+            message=message,
+            details=details,
+        )
+
+
 class RepositoryError(ApiError):
     """Raised when DynamoDB reads fail unexpectedly."""
 
