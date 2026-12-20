@@ -109,17 +109,29 @@ def test_dynamodb_failure_returns_unified_503_without_internal_details(
     assert "secret-internal-msg" not in str(body)
 
 
-def test_post_recovery_actions_is_not_implemented_and_uses_error_envelope(
-    client, operator_headers
+def test_post_recovery_actions_enforces_operator_auth_and_validation_errors(
+    client, dashboard_headers, operator_headers
 ) -> None:
-    resp = client.post(
+    unauth = client.post("/api/v1/recovery/actions", json={"incident_id": "inc-001"})
+    assert unauth.status_code == 401
+    assert unauth.json()["error"]["code"] == "UNAUTHORIZED"
+
+    forbidden = client.post(
+        "/api/v1/recovery/actions",
+        json={"incident_id": "inc-001"},
+        headers=dashboard_headers,
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"]["code"] == "FORBIDDEN"
+
+    invalid = client.post(
         "/api/v1/recovery/actions",
         json={"incident_id": "inc-001"},
         headers=operator_headers,
     )
-    assert resp.status_code in {404, 405}
-    assert "error" in resp.json()
-    assert "detail" not in resp.json()
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert "detail" not in invalid.json()
 
 
 def test_request_id_header_propagated(client, dashboard_headers) -> None:

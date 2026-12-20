@@ -181,12 +181,92 @@ def ddb_resource(aws_credentials: None):
             ],
             BillingMode="PAY_PER_REQUEST",
         )
+        resource.create_table(
+            TableName="autorecover-routing-config",
+            AttributeDefinitions=[{"AttributeName": "config_id", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "config_id", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        resource.create_table(
+            TableName="autorecover-policies",
+            AttributeDefinitions=[{"AttributeName": "policy_id", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "policy_id", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        resource.create_table(
+            TableName="autorecover-policy-guardrails",
+            AttributeDefinitions=[
+                {"AttributeName": "guardrail_key", "AttributeType": "S"}
+            ],
+            KeySchema=[{"AttributeName": "guardrail_key", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        resource.create_table(
+            TableName="autorecover-evaluation-runs",
+            AttributeDefinitions=[
+                {"AttributeName": "run_id", "AttributeType": "S"},
+                {"AttributeName": "mode", "AttributeType": "S"},
+                {"AttributeName": "started_at", "AttributeType": "S"},
+            ],
+            KeySchema=[{"AttributeName": "run_id", "KeyType": "HASH"}],
+            GlobalSecondaryIndexes=[
+                {
+                    "IndexName": "gsi-mode-started",
+                    "KeySchema": [
+                        {"AttributeName": "mode", "KeyType": "HASH"},
+                        {"AttributeName": "started_at", "KeyType": "RANGE"},
+                    ],
+                    "Projection": {"ProjectionType": "ALL"},
+                }
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
         yield resource
+
+
+def seed_routing_config(
+    ddb_resource: Any,
+    *,
+    active_inventory: str = "inventory-a",
+    standby_inventory: str = "inventory-b",
+    targets: dict[str, Any] | None = None,
+    cooldown_until: str | None = None,
+    version: int = 1,
+) -> dict[str, Any]:
+    item = {
+        "config_id": "inventory-routing",
+        "active_inventory": active_inventory,
+        "standby_inventory": standby_inventory,
+        "targets": targets
+        if targets is not None
+        else {
+            "inventory-a": {
+                "circuit_breaker_state": "CLOSED",
+                "failure_count": 0,
+                "opened_at": None,
+                "cooldown_until": None,
+            },
+            "inventory-b": {
+                "circuit_breaker_state": "CLOSED",
+                "failure_count": 0,
+                "opened_at": None,
+                "cooldown_until": None,
+            },
+        },
+        "cooldown_until": cooldown_until,
+        "version": version,
+        "updated_at": "2026-12-18T09:00:00Z",
+        "updated_by": "bootstrap",
+        "reason": "Seeded test routing config",
+    }
+    ddb_resource.Table("autorecover-routing-config").put_item(Item=item)
+    return item
 
 
 @pytest.fixture
 def api_settings() -> Settings:
     return Settings(
+        aws_region="us-east-1",
         dashboard_api_key=DASHBOARD_KEY,
         operator_api_key=OPERATOR_KEY,
     )
@@ -194,7 +274,11 @@ def api_settings() -> Settings:
 
 @pytest.fixture
 def client(ddb_resource: Any, api_settings: Settings) -> TestClient:
-    app = create_app(settings=api_settings, dynamodb_resource=ddb_resource)
+    app = create_app(
+        settings=api_settings,
+        dynamodb_resource=ddb_resource,
+        dynamodb_client=boto3.client("dynamodb", region_name="us-east-1"),
+    )
     return TestClient(app)
 
 

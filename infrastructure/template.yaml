@@ -699,6 +699,31 @@ Resources:
         - AttributeName: guardrail_key
           KeyType: HASH
 
+  EvaluationRunsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: autorecover-evaluation-runs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: run_id
+          AttributeType: S
+        - AttributeName: mode
+          AttributeType: S
+        - AttributeName: started_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: run_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-mode-started
+          KeySchema:
+            - AttributeName: mode
+              KeyType: HASH
+            - AttributeName: started_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
   ControlPlaneApi:
     Type: AWS::Serverless::Api
     Properties:
@@ -709,10 +734,11 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: autorecover-incident-management-api
-      Description: Read-only dashboard API for incidents, audit timelines, and recovery action history.
-      CodeUri: ../control-plane/api/
-      Handler: app.main.lambda_handler
+      Description: Control-Plane FastAPI service for incidents, topology, routing, metrics, simulations, and guardrailed operator actions.
+      CodeUri: ../control-plane/
+      Handler: api_lambda.lambda_handler
       Timeout: 15
+      MemorySize: 512
       Environment:
         Variables:
           INCIDENTS_TABLE:
@@ -721,8 +747,24 @@ Resources:
             Ref: AuditLogsTable
           RECOVERY_ACTIONS_TABLE:
             Ref: RecoveryActionsTable
+          ROUTING_TABLE:
+            Ref: RoutingConfigTable
+          ROUTING_CONFIG_ID: inventory-routing
+          POLICIES_TABLE:
+            Ref: PoliciesTable
+          GUARDRAILS_TABLE:
+            Ref: PolicyGuardrailsTable
+          EVALUATION_RUNS_TABLE:
+            Ref: EvaluationRunsTable
           INCIDENTS_STATUS_GSI: gsi-status-updated
           ACTIONS_INCIDENT_GSI: gsi-incident-id
+          EVALUATION_MODE_GSI: gsi-mode-started
+          RECOVERY_WORKER_FUNCTION:
+            Ref: RecoveryWorkerFunction
+          INVENTORY_A_FUNCTION:
+            Ref: InventoryServiceAFunction
+          INVENTORY_B_FUNCTION:
+            Ref: InventoryServiceBFunction
           DASHBOARD_API_KEY:
             Ref: DashboardApiKey
           OPERATOR_API_KEY:
@@ -739,25 +781,110 @@ Resources:
                     - IncidentsTable
                     - Arn
                 - Fn::Sub: "${IncidentsTable.Arn}/index/gsi-status-updated"
-            - Sid: ReadAuditLogs
+            - Sid: AuditLogsReadAndOperatorAppend
               Effect: Allow
               Action:
                 - dynamodb:Query
+                - dynamodb:PutItem
               Resource:
                 Fn::GetAtt:
                   - AuditLogsTable
                   - Arn
-            - Sid: ReadRecoveryActionsAndIncidentGsi
+            - Sid: RecoveryActionsReadAndGuardrailReserve
               Effect: Allow
               Action:
                 - dynamodb:GetItem
                 - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
               Resource:
                 - Fn::GetAtt:
                     - RecoveryActionsTable
                     - Arn
                 - Fn::Sub: "${RecoveryActionsTable.Arn}/index/gsi-incident-id"
+            - Sid: ReadRoutingConfig
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource:
+                Fn::GetAtt:
+                  - RoutingConfigTable
+                  - Arn
+            - Sid: ReadRecoveryPolicies
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                Fn::GetAtt:
+                  - PoliciesTable
+                  - Arn
+            - Sid: ManagePolicyGuardrails
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource:
+                Fn::GetAtt:
+                  - PolicyGuardrailsTable
+                  - Arn
+            - Sid: EvaluationRunsAndModeGsi
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - Fn::GetAtt:
+                    - EvaluationRunsTable
+                    - Arn
+                - Fn::Sub: "${EvaluationRunsTable.Arn}/index/gsi-mode-started"
+            - Sid: InvokeWorkerAndStandbyHealth
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource:
+                - Fn::GetAtt:
+                    - RecoveryWorkerFunction
+                    - Arn
+                - Fn::GetAtt:
+                    - InventoryServiceAFunction
+                    - Arn
+                - Fn::GetAtt:
+                    - InventoryServiceBFunction
+                    - Arn
       Events:
+        GetHealth:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/health
+            Method: GET
+        GetServices:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/services
+            Method: GET
+        GetDependencyGraph:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/dependency-graph
+            Method: GET
+        GetRoutingInventory:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/routing/inventory
+            Method: GET
         ListIncidents:
           Type: Api
           Properties:
@@ -786,6 +913,41 @@ Resources:
               Ref: ControlPlaneApi
             Path: /api/v1/recovery/actions/{action_id}
             Method: GET
+        RequestRecoveryAction:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/recovery/actions
+            Method: POST
+        GetMetrics:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/metrics
+            Method: GET
+        GetFlashSaleSimulation:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/simulations/flash-sale
+            Method: GET
+        StartFlashSaleSimulation:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/simulations/flash-sale
+            Method: POST
+        StopFlashSaleSimulation:
+          Type: Api
+          Properties:
+            RestApiId:
+              Ref: ControlPlaneApi
+            Path: /api/v1/simulations/flash-sale/stop
+            Method: POST
 
   PaymentIdempotencyTable:
     Type: AWS::DynamoDB::Table
@@ -991,6 +1153,11 @@ Outputs:
     Description: Control-plane DynamoDB recovery guardrails table name
     Value:
       Ref: PolicyGuardrailsTable
+
+  EvaluationRunsTableName:
+    Description: Control-plane DynamoDB evaluation runs table name
+    Value:
+      Ref: EvaluationRunsTable
 
   IncidentManagementApiFunctionArn:
     Description: Incident Management API Lambda ARN

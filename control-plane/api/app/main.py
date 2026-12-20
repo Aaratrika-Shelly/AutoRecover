@@ -16,9 +16,14 @@ from app.middleware.request_context import (
     extract_request_id,
 )
 from app.models.common import ErrorDetail, ErrorEnvelope
-from app.repositories.base import IncidentRepository, RecoveryActionRepository
+from app.repositories.base import (
+    EvaluationRunRepository,
+    IncidentRepository,
+    RecoveryActionRepository,
+    RoutingConfigRepository,
+)
 from app.repositories.dynamodb import create_dynamodb_repositories
-from app.routes import incidents, recovery_actions
+from app.routes import control_plane, incidents, recovery_actions
 
 _HTTP_STATUS_CODES: dict[int, str] = {
     400: "BAD_REQUEST",
@@ -69,31 +74,53 @@ def create_app(
     settings: Settings | None = None,
     incident_repository: IncidentRepository | None = None,
     action_repository: RecoveryActionRepository | None = None,
+    routing_repository: RoutingConfigRepository | None = None,
+    evaluation_repository: EvaluationRunRepository | None = None,
     dynamodb_resource: Any | None = None,
+    dynamodb_client: Any | None = None,
+    lambda_client: Any | None = None,
 ) -> FastAPI:
-    """Create and configure the Incident Management FastAPI application."""
+    """Create and configure the Control-Plane Incident Management FastAPI application."""
     resolved_settings = settings or Settings.from_env()
     logger = configure_logger(resolved_settings.log_level)
 
-    if incident_repository is None or action_repository is None:
-        default_inc_repo, default_act_repo = create_dynamodb_repositories(
+    if (
+        incident_repository is None
+        or action_repository is None
+        or routing_repository is None
+        or evaluation_repository is None
+    ):
+        (
+            default_inc_repo,
+            default_act_repo,
+            default_routing_repo,
+            default_eval_repo,
+        ) = create_dynamodb_repositories(
             resolved_settings,
             dynamodb_resource=dynamodb_resource,
         )
         incident_repository = incident_repository or default_inc_repo
         action_repository = action_repository or default_act_repo
+        routing_repository = routing_repository or default_routing_repo
+        evaluation_repository = evaluation_repository or default_eval_repo
 
     application = FastAPI(
         title="AutoRecover Incident Management API",
         version="1.0.0",
         description=(
-            "Dashboard-facing read API for incidents, append-only audit timelines, "
-            "and recovery action history."
+            "Dashboard-facing and operator Control-Plane API for service health, "
+            "dependency topology, routing state, incidents, audit timelines, "
+            "recovery actions, metrics, and simulations."
         ),
     )
     application.state.settings = resolved_settings
     application.state.incident_repository = incident_repository
     application.state.action_repository = action_repository
+    application.state.routing_repository = routing_repository
+    application.state.evaluation_repository = evaluation_repository
+    application.state.dynamodb_resource = dynamodb_resource
+    application.state.dynamodb_client = dynamodb_client
+    application.state.lambda_client = lambda_client
 
     application.add_middleware(RequestContextMiddleware, logger=logger)
 
@@ -159,6 +186,7 @@ def create_app(
             message="An unexpected error occurred",
         )
 
+    application.include_router(control_plane.router)
     application.include_router(incidents.router)
     application.include_router(recovery_actions.router)
     return application

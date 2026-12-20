@@ -10,12 +10,13 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from app.config import WorkerSettings
-from app.event_models import NormalisedIncidentEvent
+from app.event_models import NormalisedIncidentEvent, OperatorRecoveryEvent
 from app.executor import CheckoutVerifier, StandbyHealthChecker, VerificationOutcome
 from app.module_loader import load_control_plane_modules
 from app.repositories import (
     ControlPlaneStateRepository,
     TERMINAL_INCIDENT_STATUSES,
+    _normalize_dynamo,
 )
 
 logger = logging.getLogger("autorecover.recovery_worker")
@@ -276,6 +277,106 @@ class RecoveryOrchestrator:
 
             return self._diagnose_evaluate_and_execute(
                 incident=incident,
+                routing_config=routing_config,
+            )
+        finally:
+            self._state_repo.release_recovery_lock(
+                incident_id=incident_id,
+                now_iso=self._now_iso(),
+            )
+
+    def process_operator_action(
+        self, op_event: OperatorRecoveryEvent
+    ) -> OrchestrationOutcome:
+        """Execute a guardrail-reserved manual recovery action requested by an operator."""
+        now_iso = self._now_iso()
+        incident_id = op_event.incident_id
+        incident = self._state_repo.get_incident(incident_id)
+        if incident is None:
+            return OrchestrationOutcome(
+                status="OPERATOR_ACTION_NOT_FOUND",
+                incident_id=incident_id,
+                action_id=op_event.action_id,
+                reason=f"Incident '{incident_id}' was not found.",
+            )
+
+        if incident["status"] in TERMINAL_INCIDENT_STATUSES:
+            return OrchestrationOutcome(
+                status="TERMINAL_INCIDENT_SKIPPED",
+                incident_id=incident_id,
+                action_id=op_event.action_id,
+                reason=f"Incident '{incident_id}' is already terminal ({incident['status']}).",
+            )
+
+        raw_action = self._state_repo.actions_table.get_item(
+            Key={"action_id": op_event.action_id},
+            ConsistentRead=True,
+        ).get("Item")
+        latest_action = _normalize_dynamo(raw_action) if raw_action else None
+        if not latest_action:
+            return OrchestrationOutcome(
+                status="OPERATOR_ACTION_NOT_FOUND",
+                incident_id=incident_id,
+                action_id=op_event.action_id,
+                reason=f"Recovery action '{op_event.action_id}' was not found.",
+            )
+
+        if latest_action.get("status") != "REQUESTED":
+            return OrchestrationOutcome(
+                status="OPERATOR_ACTION_ALREADY_PROCESSED",
+                incident_id=incident_id,
+                action_id=op_event.action_id,
+                action_type=latest_action.get("action_type"),
+                target_service=latest_action.get("target_service"),
+                reason=(
+                    f"Action '{op_event.action_id}' is already in status "
+                    f"'{latest_action.get('status')}'."
+                ),
+            )
+
+        lock_expires = _format_utc(
+            self._clock() + timedelta(seconds=self._settings.recovery_lock_seconds)
+        )
+        acquired, routing_config = self._state_repo.acquire_recovery_lock(
+            incident_id=incident_id,
+            now_iso=now_iso,
+            lock_expires_at=lock_expires,
+        )
+        if not acquired or routing_config is None:
+            self._state_repo.append_audit_log(
+                incident_id=incident_id,
+                action_id=op_event.action_id,
+                actor=op_event.requested_by,
+                operation="OPERATOR_RECOVERY_LOCK_CONTENTION",
+                outcome="SKIPPED",
+                occurred_at=now_iso,
+                details={
+                    "lock_owner": routing_config.get("active_incident_id")
+                    if routing_config
+                    else None
+                },
+            )
+            return OrchestrationOutcome(
+                status="LOCK_CONTENTION_SKIPPED",
+                incident_id=incident_id,
+                action_id=op_event.action_id,
+                reason="Another recovery workflow currently holds the routing lock.",
+            )
+
+        try:
+            pol_mod = self._cp_modules.recovery_policy
+            action_model = pol_mod.RecoveryActionRecord.model_validate(latest_action)
+            incident = self._state_repo.get_incident(incident_id) or incident
+            if incident["status"] == "DETECTED":
+                incident = self._state_repo.transition_incident_status(
+                    incident_id=incident_id,
+                    expected_status="DETECTED",
+                    new_status="DIAGNOSING",
+                    updated_at=self._now_iso(),
+                )
+            return self._execute_action(
+                incident=incident,
+                action=action_model,
                 routing_config=routing_config,
             )
         finally:
