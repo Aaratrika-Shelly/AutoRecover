@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #020617;
+  color: #e2e8f0;
+  font-family: Arial, Helvetica, sans-serif;
+}
+.panel {
+  background: #0b1220;
+  border: 1px solid #1e293b;
+  border-radius: 14px;
+}
+.panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px;
+  border-bottom: 1px solid #1e293b;
+}
+.panel-heading h2 {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+.muted { color: #94a3b8; }
+.demo-pill, .status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #334155;
+  border-radius: 999px;
+  padding: 7px 11px;
+  color: #cbd5e1;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.action-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 9px;
+  padding: 10px 14px;
+  background: #2563eb;
+  color: white;
+  font-size: 13px;
+  font-weight: 600;
+}
+.action-button:hover { background: #1d4ed8; }
+.action-button:disabled { opacity: .55; cursor: not-allowed; }
+.action-button.secondary {
+  background: #172554;
+  border: 1px solid #1d4ed8;
+  color: #bfdbfe;
+}
+.action-button.secondary:hover { background: #1e3a8a; }
+.icon-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid #334155;
+  border-radius: 9px;
+  color: #cbd5e1;
+}
+.icon-button:hover { background: #1e293b; }
+.react-flow__background { background-color: transparent !important; }
+.react-flow__controls {
+  border: 1px solid #334155 !important;
+  box-shadow: none !important;
+}
+.react-flow__controls-button {
+  background: #0f172a !important;
+  fill: #cbd5e1 !important;
+  border-bottom: 1px solid #334155 !important;
+}
+.react-flow__minimap {
+  background: #0f172a !important;
+  border: 1px solid #334155;
+  border-radius: 8px;
+}
+@media (max-width: 640px) {
+  .panel-heading { padding: 15px; }
+}
