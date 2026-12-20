@@ -1,93 +1,104 @@
+"""Dynamic routing business logic."""
 
-import json
+from typing import Any
 import boto3
 
-from botocore.exceptions import BotoCoreError, ClientError
-
-from app.config import Settings
-from app.exceptions import (
-    InvalidInventoryTargetError,
-    CircuitBreakerOpenError,
-    InventoryInvocationError
-)
+from app.exceptions import RouterError
 
 
-class DynamicInventoryRouter:
-
-    VALID_TARGETS = {
-        "inventory-a",
-        "inventory-b"
-    }
+class InventoryRouter:
+    SUPPORTED_TARGETS = {"inventory-a", "inventory-b"}
 
     def __init__(
-        self, 
-        repository,
-        lambda_client=None,
-        settings=None
-    ):
+        self,
+        repository: Any,
+        lambda_client: Any | None = None,
+        inventory_a_function: str = "autorecover-inventory-a",
+        inventory_b_function: str = "autorecover-inventory-b",
+    ) -> None:
         self.repository = repository
-        self.settings = settings or Settings.from_env()
+        self.lambda_client = lambda_client or boto3.client("lambda")
+        self.function_names = {
+            "inventory-a": inventory_a_function,
+            "inventory-b": inventory_b_function,
+        }
 
-        self.lambda_client = lambda_client or boto3.client(
-            "lambda",
-            region_name=self.settings.aws_region
-        )
+    def route(self, request_payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(request_payload, dict):
+            raise RouterError("BAD_REQUEST", "Request payload must be a JSON object", 400,
+                              failure_category="invalid_request")
 
-    def route_request(self, payload):
+        try:
+            config = self.repository.get_routing_config()
+        except Exception:
+            raise RouterError("SERVICE_UNAVAILABLE", "Routing configuration is unavailable", 503,
+                              failure_category="dynamodb_read_failure")
 
-        # Step 1: Fetch the latest routing configuration
-        config = self.repository.get_routing_config()
+        if config is None:
+            raise RouterError("SERVICE_UNAVAILABLE", "Routing configuration is missing", 503,
+                              failure_category="missing_routing_config")
 
-        # Step 2: Identify the active inventory
-        active_inventory = config.active_inventory
+        active = config.get("active_inventory")
+        if not isinstance(active, str) or not active:
+            raise RouterError("INVALID_ROUTING_CONFIG", "Active inventory is missing", 503,
+                              failure_category="missing_active_inventory")
+        if active not in self.SUPPORTED_TARGETS:
+            raise RouterError("INVALID_ROUTING_CONFIG", "Active inventory is unsupported", 503,
+                              {"active_inventory": active}, "invalid_active_inventory")
 
-        # Step 3: Validate the target
-        if active_inventory not in self.VALID_TARGETS:
-            raise InvalidInventoryTargetError(
-                f"Invalid active inventory: {active_inventory}"
-            )
+        targets = config.get("targets")
+        if not isinstance(targets, dict):
+            raise RouterError("INVALID_ROUTING_CONFIG", "Target configuration is missing or malformed", 503,
+                              failure_category="invalid_target_config")
+        target = targets.get(active)
+        if not isinstance(target, dict):
+            raise RouterError("INVALID_ROUTING_CONFIG", "Active target configuration is missing", 503,
+                              {"active_inventory": active}, "missing_target_config")
 
-        # Step 4: Check the circuit breaker
-        target = config.targets.get(active_inventory)
+        breaker = target.get("circuit_breaker_state")
+        if breaker not in {"CLOSED", "OPEN", "HALF_OPEN"}:
+            raise RouterError("INVALID_ROUTING_CONFIG", "Active target circuit breaker state is invalid", 503,
+                              {"active_inventory": active}, "invalid_target_config")
+        if breaker == "OPEN":
+            raise RouterError("SERVICE_UNAVAILABLE", "Active inventory circuit breaker is open", 503,
+                              {"active_inventory": active}, "circuit_breaker_open")
 
-        if target is None:
-            raise InvalidInventoryTargetError(
-                f"Missing target configuration: {active_inventory}"
-            )
-
-        if target.circuit_breaker_state != "CLOSED":
-            raise CircuitBreakerOpenError(
-                f"Circuit breaker is not CLOSED for {active_inventory}"
-            )
-
-        # Step 5: Select the corresponding Lambda
-        if active_inventory == "inventory-a":
-            function_name = self.settings.inventory_a_function
-        else:
-            function_name = self.settings.inventory_b_function
-
-        # Step 6: Invoke the inventory Lambda
+        # HALF_OPEN is intentionally not given a failover or health-check semantic.
+        # The router forwards only the configured active target for CLOSED/HALF_OPEN.
         try:
             response = self.lambda_client.invoke(
-                FunctionName=function_name,
+                FunctionName=self.function_names[active],
                 InvocationType="RequestResponse",
-                Payload=json.dumps(payload).encode("utf-8")
+                Payload=__import__("json").dumps(request_payload).encode("utf-8"),
             )
+        except Exception:
+            raise RouterError("SERVICE_UNAVAILABLE", "Inventory target invocation failed", 503,
+                              {"active_inventory": active}, "lambda_invocation_failure")
 
-            if response.get("FunctionError"):
-                raise InventoryInvocationError(
-                    f"Inventory Lambda execution failed: "
-                    f"{response['FunctionError']}"
-                )
+        if response.get("FunctionError"):
+            raise RouterError("SERVICE_UNAVAILABLE", "Inventory target returned a function error", 502,
+                              {"active_inventory": active}, "lambda_function_error")
 
-            response_payload = response["Payload"].read()
+        raw_payload = response.get("Payload")
+        if raw_payload is None:
+            raise RouterError("BAD_GATEWAY", "Inventory target returned no response payload", 502,
+                              {"active_inventory": active}, "missing_downstream_payload")
+        try:
+            payload = raw_payload.read()
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8")
+            downstream = __import__("json").loads(payload)
+        except Exception:
+            raise RouterError("BAD_GATEWAY", "Inventory target returned malformed response payload", 502,
+                              {"active_inventory": active}, "malformed_downstream_payload")
 
-            return json.loads(response_payload)
+        if not isinstance(downstream, dict) or "status_code" not in downstream or "body" not in downstream:
+            raise RouterError("BAD_GATEWAY", "Inventory target returned an invalid response structure", 502,
+                              {"active_inventory": active}, "invalid_downstream_response")
+        status_code = downstream.get("status_code")
+        body = downstream.get("body")
+        if not isinstance(status_code, int) or not isinstance(body, dict):
+            raise RouterError("BAD_GATEWAY", "Inventory target returned an invalid response structure", 502,
+                              {"active_inventory": active}, "invalid_downstream_response")
 
-        except InventoryInvocationError:
-            raise
-
-        except Exception as error:
-            raise InventoryInvocationError(
-                "Unable to invoke inventory Lambda."
-            ) from error
+        return downstream

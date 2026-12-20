@@ -1,2 +1,4 @@
 -r requirements.txt
-pytest>=8.0,<10
+pytest>=8.0.0
+moto[dynamodb]>=5.0.0
+pyyaml>=6.0.0

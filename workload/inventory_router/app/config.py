@@ -1,37 +1,21 @@
+"""Environment configuration for the Inventory Router."""
 
-import os
 from dataclasses import dataclass
+import os
 
 
-@dataclass
+@dataclass(frozen=True)
 class Settings:
-    routing_table: str
-    inventory_a_function: str
-    inventory_b_function: str
-    aws_region: str
-    log_level: str
+    routing_table: str = "autorecover-routing-config"
+    inventory_a_function: str = "autorecover-inventory-a"
+    inventory_b_function: str = "autorecover-inventory-b"
+    log_level: str = "INFO"
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls) -> "Settings":
         return cls(
-            routing_table=os.getenv(
-                "ROUTING_TABLE",
-                "autorecover-routing-config"
-            ),
-            inventory_a_function=os.getenv(
-                "INVENTORY_A_FUNCTION",
-                "autorecover-inventory-a"
-            ),
-            inventory_b_function=os.getenv(
-                "INVENTORY_B_FUNCTION",
-                "autorecover-inventory-b"
-            ),
-            aws_region=os.getenv(
-                "AWS_REGION",
-                "ap-south-1"
-            ),
-            log_level=os.getenv(
-                "LOG_LEVEL",
-                "INFO"
-            )
+            routing_table=os.environ.get("ROUTING_CONFIG_TABLE", "autorecover-routing-config"),
+            inventory_a_function=os.environ.get("INVENTORY_A_FUNCTION", "autorecover-inventory-a"),
+            inventory_b_function=os.environ.get("INVENTORY_B_FUNCTION", "autorecover-inventory-b"),
+            log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         )

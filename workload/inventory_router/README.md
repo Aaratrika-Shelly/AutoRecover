@@ -1,163 +1,57 @@
 # Dynamic Inventory Router
 
-## Overview
+The Inventory Router is an internal Lambda between the Order Service and Inventory A/B. It is not exposed by API Gateway.
 
-The Dynamic Inventory Router is an internal AWS Lambda service in the AutoRecover project.
+## Responsibility
 
-Its responsibility is to route inventory requests to the currently active inventory service (Inventory A or Inventory B) using the latest routing configuration stored in Amazon DynamoDB.
+For each request, the router:
 
-The router does not independently decide when to fail over. Recovery Worker owns failover decisions and routing configuration updates.
+1. Reads `autorecover-routing-config` for `config_id = "inventory-routing"` with `ConsistentRead=True`.
+2. Reads `active_inventory` and resolves `targets[active_inventory]`.
+3. Rejects the request if the active target breaker is `OPEN`.
+4. Invokes the configured active Inventory Lambda synchronously with `InvocationType=RequestResponse`.
+5. Returns the downstream `{status_code, body}` response unchanged.
 
-## Architecture
+The router does not choose a standby, perform health checks, or update routing or circuit-breaker state. Recovery and failover decisions belong exclusively to the Recovery Worker.
 
-The request flow is:
+## Routing configuration
 
-1. Order Service invokes the Dynamic Inventory Router.
-2. Router reads the latest routing configuration from DynamoDB.
-3. Router identifies the active inventory target.
-4. Router validates the target and checks its circuit-breaker state.
-5. Router invokes the corresponding Inventory Lambda.
-6. Router returns the downstream response.
+The authoritative schema is defined in `docs/schemas.md`, Section 3. Supported active values are `inventory-a` and `inventory-b`. Circuit-breaker states are `CLOSED`, `OPEN`, and `HALF_OPEN`. `HALF_OPEN` has no separate router semantics because the contracts define no forwarding behavior for that state; it is therefore treated as non-OPEN and routed to the configured active target. Maintainers should clarify whether `HALF_OPEN` should fail fast or receive probes before changing this behavior.
 
-A strongly consistent DynamoDB read is performed for every request to avoid using stale routing information.
+## Environment variables
 
-## Project Structure
+| Variable | Default | Purpose |
+|---|---|---|
+| `ROUTING_CONFIG_TABLE` | `autorecover-routing-config` | Routing configuration DynamoDB table |
+| `INVENTORY_A_FUNCTION` | `autorecover-inventory-a` | Inventory A Lambda identifier |
+| `INVENTORY_B_FUNCTION` | `autorecover-inventory-b` | Inventory B Lambda identifier |
+| `LOG_LEVEL` | `INFO` | Structured log level |
 
-```text
-inventory_router/
-├── app/
-│   ├── __init__.py
-│   ├── config.py
-│   ├── exceptions.py
-│   ├── handler.py
-│   ├── models.py
-│   ├── repository.py
-│   └── router.py
-├── tests/
-│   ├── __init__.py
-│   ├── test_repository.py
-│   └── test_router.py
-├── requirements.txt
-├── requirements-dev.txt
-└── README.md
-```
+## IAM permissions
 
-## Routing Configuration
+The router execution role is granted read access to `autorecover-routing-config` and `lambda:InvokeFunction` only for Inventory A and Inventory B. It has no public API route and no routing-table write permission.
 
-The router reads the `inventory-routing` item from the `autorecover-routing-config` DynamoDB table.
+## Request and response flow
 
-Example configuration:
+The original request object is JSON-serialized and passed to the selected Lambda without field changes. A successful downstream response must contain an integer `status_code` and object `body`. Lambda `FunctionError`, missing/malformed payloads, and invalid response structures return a safe router error envelope instead of internal exception details.
 
-```json
-{
-  "config_id": "inventory-routing",
-  "active_inventory": "inventory-b",
-  "standby_inventory": "inventory-a",
-  "targets": {
-    "inventory-a": {
-      "circuit_breaker_state": "OPEN",
-      "failure_count": 5,
-      "opened_at": "2026-12-18T09:01:00Z",
-      "cooldown_until": "2026-12-18T09:03:00Z"
-    },
-    "inventory-b": {
-      "circuit_breaker_state": "CLOSED",
-      "failure_count": 0,
-      "opened_at": null,
-      "cooldown_until": null
-    }
-  },
-  "version": 2
-}
-```
-
-The router checks the circuit-breaker state of the active inventory target before invoking it.
-
-Supported circuit-breaker states include:
-
-- `CLOSED`
-- `OPEN`
-- `HALF_OPEN`
-
-The router currently permits routing only when the active target's state is `CLOSED`.
-
-## Configuration
-
-The router uses environment variables:
-
-| Variable | Description |
-|---|---|
-| `ROUTING_TABLE` | DynamoDB routing configuration table |
-| `INVENTORY_A_FUNCTION` | Inventory A Lambda function name |
-| `INVENTORY_B_FUNCTION` | Inventory B Lambda function name |
-| `AWS_REGION` | AWS deployment region |
-| `LOG_LEVEL` | Logging level |
-
-Default values are defined in `app/config.py`.
-
-## Error Handling
-
-The router handles the following conditions:
-
-- Missing routing configuration
-- Invalid active inventory target
-- Missing target configuration
-- Open or non-closed circuit breaker
-- DynamoDB read failures
-- Inventory Lambda invocation failures
-- Unexpected handler errors
-
-Application-specific routing errors are represented by custom exceptions in `app/exceptions.py`.
-
-The Lambda handler returns structured error responses with request IDs for troubleshooting.
-
-## Local Setup
-
-Install dependencies:
+## Local setup and tests
 
 ```bash
+cd workload/inventory_router
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements-dev.txt
+pytest -q
 ```
 
-Run the test suite from the service directory:
+## SAM deployment
+
+From the repository root:
 
 ```bash
-python -m pytest -v
+sam build --template-file infrastructure/template.yaml
+sam deploy --guided --template-file infrastructure/template.yaml
 ```
 
-The tests use mocked AWS clients and repositories. They do not require a live AWS account.
-
-## AWS Infrastructure
-
-The infrastructure template is maintained at:
-
-```text
-infrastructure/template.yaml
-```
-
-It defines:
-
-- The routing configuration DynamoDB table
-- The Dynamic Inventory Router Lambda
-- Environment variables
-- Read access to the routing table
-- Permission to invoke Inventory A and Inventory B
-
-The Inventory A and Inventory B function ARNs are supplied as template parameters.
-
-AWS deployment and integration testing must be completed separately.
-
-## Design Responsibilities
-
-The Dynamic Inventory Router:
-
-- Reads routing configuration before every request.
-- Uses strongly consistent DynamoDB reads.
-- Routes requests to the configured active inventory.
-- Checks the active target's circuit-breaker state.
-- Preserves the downstream inventory response.
-- Does not modify routing configuration.
-- Does not independently perform failover.
-- Does not maintain a long-lived routing cache.
-
-Recovery Worker is responsible for updating the routing configuration and managing failover decisions.
+The template deploys the router independently as `InventoryRouterFunction` and does not add an API Gateway event for it.
